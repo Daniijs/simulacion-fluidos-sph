@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sph-fluid-simulation"
+version = "1.0.0"
+description = "3D Smoothed Particle Hydrodynamics (SPH) fluid simulator in Python and NumPy with POV-Ray and RealFlow export."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [{ name = "Daniel Jiménez Soler" }]
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+sph-sim = "sph.cli:main"
+sph-video = "sph.exporters.video:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

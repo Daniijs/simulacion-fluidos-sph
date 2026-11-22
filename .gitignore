@@ -1,17 +1,23 @@
-# Salida generada por la simulación y el render
+# Simulation and render outputs
+output/
 POV_Frames/
 RF_Frames/
 Videos/
 *.pov.bak
 /simulacion_fluidos.mp4
+/fluid_simulation.mp4
 
 # Python
 __pycache__/
 *.py[cod]
+*.egg-info/
+build/
+dist/
 .venv/
 venv/
+.pytest_cache/
 
-# Sistema / IDE
+# OS / IDE
 .DS_Store
 Thumbs.db
 .vscode/
