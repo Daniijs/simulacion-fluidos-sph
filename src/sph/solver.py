@@ -1,4 +1,18 @@
-"""Smoothed Particle Hydrodynamics (SPH) density, pressure, and force solver."""
+"""Weakly compressible SPH (WCSPH) solver, vectorized with NumPy.
+
+Equations (Müller et al. 2003 kernels, Becker & Teschner 2007 state equation):
+
+* density   ``rho_i = sum_j m_j W_poly6(r_ij)``
+* pressure  ``p_i = B ((rho_i / rho_0)^gamma - 1)``, clamped at 0 (Tait)
+* pressure  ``F_i = -sum_j V_i V_j (p_i + p_j) / 2 * grad W_spiky(r_ij)``
+* viscosity ``F_i = mu sum_j V_i V_j (v_j - v_i) lap W_visc(r_ij)``
+
+The neighbor search returns every interacting pair ``(i, j)`` once, kernel
+values are evaluated for all pairs at once and per-particle sums are
+accumulated with ``np.bincount``: there is no per-particle Python loop.
+Each pair force is applied with opposite signs to ``i`` and ``j`` (Newton's
+third law), so internal forces conserve linear momentum.
+"""
 
 from __future__ import annotations
 
@@ -9,24 +23,52 @@ from sph.particles import ParticleSystem
 from sph.spatial_hash import SpatialHashGrid
 
 
-class SPHSolver:
-    """Computes SPH density, pressure, viscosity, and surface cohesion forces."""
+class SPHKernels:
+    """Precomputed 3D smoothing-kernel constants (Müller et al., 2003)."""
 
     def __init__(self, config: FluidConfig) -> None:
         self.config = config
         self.h = config.smoothing_radius
         self.h2 = self.h * self.h
         self.rest_density = config.rest_density
-        self.viscosity = config.viscosity
-        self.pressure_stiffness = config.pressure_stiffness
-        self.cohesion_coeff = config.cohesion_coeff
-        self.max_force = config.max_force
-
-        # Precomputed 3D smoothing kernel constants (Müller et al., 2003).
         self._poly6_const = 315.0 / (64.0 * np.pi * (self.h ** 9))
         self._spiky_grad_const = -45.0 / (np.pi * (self.h ** 6))
         self._visc_lap_const = 45.0 / (np.pi * (self.h ** 6))
         self._self_density_factor = self._poly6_const * (self.h2 ** 3)
+
+    def poly6(self, r2: np.ndarray) -> np.ndarray:
+        """Poly6 density kernel W(r) evaluated from squared distances."""
+        return self._poly6_const * np.clip(self.h2 - r2, 0.0, None) ** 3
+
+    def spiky_gradient(self, r_ij: np.ndarray, r: np.ndarray) -> np.ndarray:
+        """Gradient of the Spiky kernel with respect to x_i (points from i towards j)."""
+        return (self._spiky_grad_const * (self.h - r) ** 2 / r)[:, None] * r_ij
+
+    def equation_of_state(self, density: np.ndarray) -> np.ndarray:
+        """Tait equation, clamped at zero to avoid tensile instability at the free surface."""
+        ratio = density / self.rest_density
+        return np.maximum(0.0, self.config.eos_stiffness * (ratio ** self.config.eos_gamma - 1.0))
+
+    def store_forces(self, particles: ParticleSystem, forces: np.ndarray) -> None:
+        """Store forces with a safety limit on the resulting acceleration."""
+        num = particles.count
+        limit = (self.config.max_acceleration * particles.masses[:num].astype(np.float64))[:, None]
+        particles.forces[:num] = np.clip(forces, -limit, limit)
+
+
+def scatter_pairs(i: np.ndarray, j: np.ndarray, values: np.ndarray, num: int) -> np.ndarray:
+    """Accumulate antisymmetric pair vectors: ``+values`` on ``i`` and ``-values`` on ``j``."""
+    out = np.empty((num, 3))
+    for axis in range(3):
+        component = values[:, axis]
+        out[:, axis] = np.bincount(i, weights=component, minlength=num) - np.bincount(
+            j, weights=component, minlength=num
+        )
+    return out
+
+
+class SPHSolver(SPHKernels):
+    """Pure NumPy WCSPH reference implementation."""
 
     def compute_forces(self, particles: ParticleSystem, grid: SpatialHashGrid) -> None:
         """Update particle densities, pressures, neighbor counts, and internal forces."""
@@ -34,84 +76,33 @@ class SPHSolver:
         if num == 0:
             return
 
-        pos = particles.positions[:num]
-        vel = particles.velocities[:num]
-        dens = particles.densities[:num]
-        pres = particles.pressures[:num]
-        forces = particles.forces[:num]
-        masses = particles.masses[:num]
-        neighbor_counts = particles.neighbor_counts[:num]
+        vel = particles.velocities[:num].astype(np.float64)
+        masses = particles.masses[:num].astype(np.float64)
 
-        forces.fill(0.0)
-        neighbor_counts.fill(0)
+        i, j, r_ij, r2 = grid.find_pairs(self.h)
+        r_ij = r_ij.astype(np.float64)
+        r2 = r2.astype(np.float64)
 
-        neighbors_by_cell = grid.build_cell_neighbors()
-        keys = grid.particle_keys.tolist()
+        # Pass 1: density (self contribution + symmetric neighbor sums) and pressure.
+        w = self.poly6(r2)
+        density = masses * self._self_density_factor
+        density += np.bincount(i, weights=masses[j] * w, minlength=num)
+        density += np.bincount(j, weights=masses[i] * w, minlength=num)
+        pressure = self.equation_of_state(density)
 
-        # Cache filtered neighbor data from the density pass to reuse in the force pass.
-        neighborhood_cache: list[tuple[np.ndarray, np.ndarray, np.ndarray] | None] = [None] * num
+        particles.densities[:num] = density
+        particles.pressures[:num] = pressure
+        particles.neighbor_counts[:num] = np.bincount(i, minlength=num) + np.bincount(j, minlength=num)
 
-        # Pass 1: density and Tait-like linear pressure state equation.
-        for i in range(num):
-            key = (keys[i][0], keys[i][1], keys[i][2])
-            candidates = neighbors_by_cell.get(key)
-            self_density = masses[i] * self._self_density_factor
+        # Pass 2: pair forces acting on i (the force on j is exactly the opposite).
+        r = np.sqrt(r2)
+        volume = masses / np.maximum(density, self.rest_density)
+        vol_prod = volume[i] * volume[j]
 
-            if candidates is None or candidates.size <= 1:
-                dens[i] = self_density
-                pres[i] = max(0.0, self.pressure_stiffness * (self_density - self.rest_density))
-                continue
+        p_avg = 0.5 * (pressure[i] + pressure[j])
+        f_pair = -(vol_prod * p_avg)[:, None] * self.spiky_gradient(r_ij, r)
 
-            r_vecs = pos[i] - pos[candidates]
-            r2 = np.sum(r_vecs * r_vecs, axis=1)
-            valid = (r2 < self.h2) & (candidates != i) & (r2 > 1e-9)
-            n_idx = candidates[valid]
+        lap_w = self._visc_lap_const * (self.h - r)
+        f_pair += (self.config.viscosity * vol_prod * lap_w)[:, None] * (vel[j] - vel[i])
 
-            if n_idx.size == 0:
-                dens[i] = self_density
-                pres[i] = max(0.0, self.pressure_stiffness * (self_density - self.rest_density))
-                continue
-
-            r2_valid = r2[valid]
-            r_vecs_valid = r_vecs[valid]
-
-            density_i = self_density + float(
-                np.sum(masses[n_idx] * self._poly6_const * ((self.h2 - r2_valid) ** 3))
-            )
-            dens[i] = density_i
-            pres[i] = max(0.0, self.pressure_stiffness * (density_i - self.rest_density))
-            neighbor_counts[i] = n_idx.size
-            neighborhood_cache[i] = (n_idx, r_vecs_valid, r2_valid)
-
-        # Pass 2: pressure gradient, viscosity Laplacian, and simple cohesion.
-        for i in range(num):
-            cached = neighborhood_cache[i]
-            if cached is None:
-                continue
-
-            n_idx, r_vecs, r2 = cached
-            distances = np.sqrt(r2)
-            h_minus_r = self.h - distances
-
-            rho_i = max(float(dens[i]), self.rest_density)
-            vol_i = masses[i] / rho_i
-            rho_j = np.maximum(dens[n_idx], self.rest_density)
-            vol_j = masses[n_idx] / rho_j
-            vol_prod = vol_i * vol_j
-
-            # Pressure force (symmetric average pressure with Spiky gradient).
-            p_avg = 0.5 * (pres[i] + pres[n_idx])
-            grad_w = (self._spiky_grad_const * (h_minus_r ** 2) / distances)[:, np.newaxis] * r_vecs
-            f_pressure = -np.sum((vol_prod * p_avg)[:, np.newaxis] * grad_w, axis=0)
-
-            # Viscosity force.
-            v_diff = vel[n_idx] - vel[i]
-            lap_w = (self._visc_lap_const * h_minus_r)[:, np.newaxis]
-            f_viscosity = np.sum(self.viscosity * vol_prod[:, np.newaxis] * v_diff * lap_w, axis=0)
-
-            # Surface cohesion term to reduce stray particle dispersion.
-            cohesion_weight = (masses[n_idx] * self.cohesion_coeff * (h_minus_r ** 3))[:, np.newaxis]
-            f_cohesion = np.sum(cohesion_weight * (-r_vecs), axis=0)
-
-            f_total = f_pressure + f_viscosity + f_cohesion
-            forces[i] = np.clip(f_total, -self.max_force, self.max_force)
+        self.store_forces(particles, scatter_pairs(i, j, f_pair, num))

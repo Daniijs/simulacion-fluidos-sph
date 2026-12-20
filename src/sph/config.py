@@ -4,21 +4,64 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
+
+
+@lru_cache(maxsize=64)
+def _lattice_kernel_sum(spacing: float, h: float) -> float:
+    """Sum of the Poly6 kernel over a cubic lattice (including the center particle)."""
+    k = int(math.ceil(h / spacing))
+    total = 0.0
+    poly6 = 315.0 / (64.0 * math.pi * h**9)
+    for ix in range(-k, k + 1):
+        for iy in range(-k, k + 1):
+            for iz in range(-k, k + 1):
+                r2 = (ix * ix + iy * iy + iz * iz) * spacing * spacing
+                if r2 < h * h:
+                    total += poly6 * (h * h - r2) ** 3
+    return total
 
 
 @dataclass(frozen=True)
 class FluidConfig:
-    """Physical parameters governing the SPH fluid."""
+    """Physical and numerical parameters of the weakly compressible SPH fluid.
+
+    The particle mass is calibrated so that the SPH density of an undisturbed
+    cubic lattice is exactly ``rest_density``. Using ``rho_0 * spacing^3``
+    instead leaves the initial block ~1% over-dense, which with a stiff Tait
+    equation becomes a pressure kick several times the hydrostatic pressure.
+    """
 
     particle_spacing: float = 0.024
-    particle_mass: float = 0.014
     particle_radius: float = 0.014
     rest_density: float = 1000.0
-    viscosity: float = 0.35
-    pressure_stiffness: float = 5500.0
-    smoothing_radius: float = 0.068
-    cohesion_coeff: float = 0.45
-    max_force: float = 120.0
+    viscosity: float = 5.0
+    speed_of_sound: float = 40.0
+    eos_gamma: float = 7.0
+    smoothing_radius: float = 0.060
+    max_acceleration: float = 2000.0
+
+    @property
+    def particle_mass(self) -> float:
+        return self.rest_density / _lattice_kernel_sum(self.particle_spacing, self.smoothing_radius)
+
+    @property
+    def eos_stiffness(self) -> float:
+        """Tait bulk modulus ``B = rho_0 c^2 / gamma``."""
+        return self.rest_density * self.speed_of_sound**2 / self.eos_gamma
+
+
+@dataclass(frozen=True)
+class PBFConfig:
+    """Position Based Fluids parameters (Macklin & Müller, 2013)."""
+
+    substeps: int = 4
+    iterations: int = 4
+    relaxation: float = 0.01
+    scorr_k: float = 0.02
+    scorr_n: int = 4
+    scorr_dq: float = 0.2
+    xsph: float = 0.02
 
 
 @dataclass(frozen=True)
@@ -128,10 +171,31 @@ class SimulationConfig:
     emitter: EmitterConfig | None = None
     initial_block: InitialBlockConfig | None = None
     gravity: tuple[float, float, float] = (0.0, -9.81, 0.0)
-    dt: float = 0.0005
-    substeps: int = 10
+    solver: str = "pbf"
+    pbf: PBFConfig = PBFConfig()
+    frame_time: float = 0.01
+    substeps: int | None = None
     total_frames: int = 600
     initial_capacity: int = 10000
+
+    def time_step(self) -> tuple[float, int]:
+        """Return ``(dt, substeps)`` for one frame with the configured solver.
+
+        PBF is unconditionally stable and uses a fixed number of substeps. WCSPH
+        is explicit, so its time step obeys the CFL condition
+        ``dt <= 0.4 h / c`` (Monaghan 1992).
+        """
+        if self.substeps is not None:
+            substeps = self.substeps
+        elif self.solver == "pbf":
+            substeps = self.pbf.substeps
+        else:
+            dt_cfl = 0.4 * self.fluid.smoothing_radius / (1.1 * self.fluid.speed_of_sound)
+            substeps = max(1, math.ceil(self.frame_time / dt_cfl))
+        return self.frame_time / substeps, substeps
+
+
+SOLVERS = ("pbf", "wcsph")
 
 
 def dam_break_config() -> SimulationConfig:
@@ -139,15 +203,11 @@ def dam_break_config() -> SimulationConfig:
     return SimulationConfig(
         name="dam-break",
         fluid=FluidConfig(
-            particle_spacing=0.052,
-            particle_mass=0.141,
-            particle_radius=0.028,
-            rest_density=1000.0,
-            viscosity=0.35,
-            pressure_stiffness=5200.0,
-            smoothing_radius=0.120,
-            cohesion_coeff=0.45,
-            max_force=200.0,
+            particle_spacing=0.032,
+            particle_radius=0.018,
+            smoothing_radius=0.072,
+            viscosity=5.0,
+            speed_of_sound=40.0,
         ),
         tank=TankBounds(
             x_min=-1.15,
@@ -165,14 +225,15 @@ def dam_break_config() -> SimulationConfig:
             CylinderObstacle(x=0.38, z=0.15, radius=0.11, y_min=0.0, y_max=1.10),
         ),
         boxes=(
-            BoxObstacle(min_corner=(0.74, 0.0, -0.40), max_corner=(0.88, 0.24, 0.40)),
+            # The weir spans the full tank width (it extends into the side walls).
+            BoxObstacle(min_corner=(0.74, 0.0, -0.45), max_corner=(0.88, 0.24, 0.45)),
         ),
         initial_block=InitialBlockConfig(
-            min_corner=(-1.10, 0.04, -0.38),
-            max_corner=(-0.44, 0.94, 0.38),
+            min_corner=(-1.114, 0.036, -0.384),
+            max_corner=(-0.44, 0.92, 0.39),
             jitter_ratio=0.08,
         ),
-        total_frames=600,
+        total_frames=400,
     )
 
 
@@ -182,14 +243,10 @@ def cascade_config() -> SimulationConfig:
         name="cascade",
         fluid=FluidConfig(
             particle_spacing=0.022,
-            particle_mass=0.011,
             particle_radius=0.013,
-            rest_density=1000.0,
-            viscosity=0.35,
-            pressure_stiffness=5000.0,
-            smoothing_radius=0.062,
-            cohesion_coeff=0.45,
-            max_force=110.0,
+            smoothing_radius=0.050,
+            viscosity=1.0,
+            speed_of_sound=40.0,
         ),
         tank=TankBounds(
             x_min=-1.1,
@@ -205,13 +262,13 @@ def cascade_config() -> SimulationConfig:
             SphereObstacle(center=(0.22, 0.44, 0.06), radius=0.24),
         ),
         boxes=(
-            BoxObstacle(min_corner=(0.82, 0.0, -0.43), max_corner=(0.94, 0.22, 0.43)),
+            BoxObstacle(min_corner=(0.82, 0.0, -0.48), max_corner=(0.94, 0.22, 0.48)),
         ),
         emitter=EmitterConfig(
             position=(-0.55, 1.52, 0.0),
             velocity=(0.25, -1.25, 0.0),
             column_radius=0.14,
-            total_layers=28,
+            total_layers=110,
         ),
         total_frames=750,
     )
@@ -223,14 +280,10 @@ def classic_config() -> SimulationConfig:
         name="classic",
         fluid=FluidConfig(
             particle_spacing=0.02,
-            particle_mass=0.008,
             particle_radius=0.012,
-            rest_density=1000.0,
-            viscosity=0.4,
-            pressure_stiffness=5000.0,
-            smoothing_radius=0.06,
-            cohesion_coeff=0.5,
-            max_force=100.0,
+            smoothing_radius=0.045,
+            viscosity=1.0,
+            speed_of_sound=40.0,
         ),
         tank=TankBounds(
             x_min=-1.2,
@@ -248,7 +301,7 @@ def classic_config() -> SimulationConfig:
             position=(-0.4, 1.6, 0.0),
             velocity=(0.0, -1.2, 0.0),
             column_radius=0.14,
-            total_layers=25,
+            total_layers=90,
         ),
         total_frames=2000,
     )

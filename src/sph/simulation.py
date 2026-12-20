@@ -11,12 +11,43 @@ from sph.collisions import (
     resolve_sphere_collision,
     resolve_tank_collisions,
 )
-from sph.config import SimulationConfig
+from sph.config import SOLVERS, SimulationConfig
 from sph.emitter import CircularLayerEmitter, generate_fluid_block
 from sph.integrator import step_semi_implicit_euler
 from sph.particles import ParticleSystem
+from sph.pbf import NumbaPBFSolver, PBFSolver
 from sph.solver import SPHSolver
 from sph.spatial_hash import SpatialHashGrid
+
+BACKENDS = ("auto", "numpy", "numba")
+
+
+def resolve_backend(backend: str = "auto") -> str:
+    """Map ``auto`` to ``numba`` when it is installed, else ``numpy``."""
+    if backend not in BACKENDS:
+        raise ValueError(f"Unknown backend '{backend}'. Expected one of: {', '.join(BACKENDS)}")
+    from sph.solver_numba import numba_available
+
+    if backend == "auto":
+        return "numba" if numba_available() else "numpy"
+    if backend == "numba" and not numba_available():
+        raise ImportError("Numba backend requested but numba is not installed (pip install -e .[fast])")
+    return backend
+
+
+def make_solver(config: SimulationConfig, backend: str = "auto"):
+    """Create the solver selected by ``config.solver`` for the given backend."""
+    if config.solver not in SOLVERS:
+        raise ValueError(f"Unknown solver '{config.solver}'. Expected one of: {', '.join(SOLVERS)}")
+    backend = resolve_backend(backend)
+    if config.solver == "pbf":
+        cls = NumbaPBFSolver if backend == "numba" else PBFSolver
+        return cls(config.fluid, config.pbf)
+    if backend == "numba":
+        from sph.solver_numba import NumbaSPHSolver
+
+        return NumbaSPHSolver(config.fluid)
+    return SPHSolver(config.fluid)
 
 
 class FrameExporter(Protocol):
@@ -32,18 +63,21 @@ class FrameExporter(Protocol):
 
 
 class FluidSimulation:
-    """Runs the SPH time-stepping loop and dispatches exported frames."""
+    """Runs the time-stepping loop and dispatches exported frames."""
 
     def __init__(
         self,
         config: SimulationConfig,
         exporters: list[FrameExporter] | None = None,
+        backend: str = "auto",
     ) -> None:
         self.config = config
         self.exporters = exporters or []
+        self.backend = resolve_backend(backend)
         self.particles = ParticleSystem(initial_capacity=config.initial_capacity)
         self.grid = SpatialHashGrid(cell_size=config.fluid.smoothing_radius)
-        self.solver = SPHSolver(config.fluid)
+        self.solver = make_solver(config, self.backend)
+        self.dt, self.substeps = config.time_step()
         self.emitter = (
             CircularLayerEmitter(config.emitter, config.fluid)
             if config.emitter is not None
@@ -61,40 +95,47 @@ class FluidSimulation:
             total += self.emitter.estimate_total_particles()
         return total
 
+    def collide(self, particles: ParticleSystem) -> None:
+        """Project particles out of the tank walls and every obstacle."""
+        resolve_tank_collisions(particles, self.config.tank)
+        for sphere in self.config.spheres:
+            resolve_sphere_collision(particles, sphere)
+        for cylinder in self.config.cylinders:
+            resolve_cylinder_collision(particles, cylinder)
+        for box in self.config.boxes:
+            resolve_box_collision(particles, box)
+
     def step_substep(self) -> None:
-        """Advance the simulation by one integration substep `dt`."""
+        """Advance the simulation by one substep ``dt``."""
         if self.emitter is not None:
-            self.emitter.step(self.particles, self.config.dt)
+            self.emitter.step(self.particles, self.dt)
 
         if self.particles.count > 0:
-            self.grid.update(self.particles.positions[: self.particles.count])
-            self.solver.compute_forces(self.particles, self.grid)
-            step_semi_implicit_euler(self.particles, self.config.dt, self.config.gravity)
-            resolve_tank_collisions(self.particles, self.config.tank)
-            for sphere in self.config.spheres:
-                resolve_sphere_collision(self.particles, sphere)
-            for cylinder in self.config.cylinders:
-                resolve_cylinder_collision(self.particles, cylinder)
-            for box in self.config.boxes:
-                resolve_box_collision(self.particles, box)
+            if self.config.solver == "pbf":
+                self.solver.step(self.particles, self.dt, self.config.gravity, self.collide)
+            else:
+                self.grid.update(self.particles.positions[: self.particles.count])
+                self.solver.compute_forces(self.particles, self.grid)
+                step_semi_implicit_euler(self.particles, self.dt, self.config.gravity)
+                self.collide(self.particles)
 
-        self.sim_time += self.config.dt
+        self.sim_time += self.dt
 
     def step_frame(self, frame_index: int) -> None:
-        """Advance one full frame (`substeps * dt`) and invoke all registered exporters."""
-        for _ in range(self.config.substeps):
+        """Advance one frame (``substeps * dt``) and invoke all registered exporters."""
+        for _ in range(self.substeps):
             self.step_substep()
 
         for exporter in self.exporters:
             exporter.export_frame(frame_index, self.particles, self.config, self.sim_time)
 
-    def run(self, log_every: int = 10) -> None:
-        """Execute all configured frames and print periodic progress updates."""
+    def run(self, log_every: int = 10) -> float:
+        """Execute all configured frames, print progress and return the wall time."""
         target_particles = self.estimate_total_particles()
         print(
-            f"Starting SPH simulation [{self.config.name}]: {self.config.total_frames} frames, "
-            f"{self.config.substeps} substeps/frame (dt={self.config.dt}s), "
-            f"target {target_particles} particles"
+            f"Starting simulation [{self.config.name}]: {self.config.solver.upper()} solver, "
+            f"{self.backend} backend, {target_particles} particles, {self.config.total_frames} frames "
+            f"x {self.substeps} substeps (dt={self.dt * 1000:.3f} ms)"
         )
 
         start_wall = time.perf_counter()
@@ -106,10 +147,11 @@ class FluidSimulation:
                 ms_per_frame = (elapsed / (frame + 1)) * 1000.0
                 print(
                     f"Frame {frame + 1:4d}/{self.config.total_frames} | "
-                    f"Particles: {self.particles.count:4d} | "
+                    f"Particles: {self.particles.count:5d} | "
                     f"Sim time: {self.sim_time:.3f}s | "
                     f"Avg: {ms_per_frame:.1f} ms/frame"
                 )
 
         total_wall = time.perf_counter() - start_wall
         print(f"Simulation finished in {total_wall:.2f}s.")
+        return total_wall
