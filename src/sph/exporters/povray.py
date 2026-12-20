@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
+
 from sph.config import (
     BoxObstacle,
     CylinderObstacle,
@@ -15,21 +17,35 @@ from sph.particles import ParticleSystem
 
 
 class PovRayExporter:
-    """Exports each simulation frame as a self-contained POV-Ray `.pov` scene."""
+    """Exports each simulation frame as a self-contained POV-Ray `.pov` scene.
+
+    The water surface is either a triangle mesh reconstructed with marching
+    cubes (``surface="mesh"``, fast and clean, needs scikit-image) or a metaball
+    blob with one component per particle (``surface="blob"``, no extra
+    dependency but much slower to trace). Photon-mapped caustics are optional
+    because they multiply render time.
+    """
 
     def __init__(
         self,
         output_dir: str | Path,
-        preset: str = "dark",
+        preset: str = "light",
+        surface: str = "mesh",
+        caustics: bool = False,
         blob_radius_scale: float = 4.2,
         blob_threshold: float = 0.32,
     ) -> None:
         if preset not in ("dark", "light"):
             raise ValueError("preset must be 'dark' or 'light'")
+        if surface not in ("mesh", "blob"):
+            raise ValueError("surface must be 'mesh' or 'blob'")
         self.output_dir = Path(output_dir)
         self.preset = preset
+        self.surface = surface
+        self.caustics = caustics
         self.blob_radius_scale = blob_radius_scale
         self.blob_threshold = blob_threshold
+        self._reconstructor = None
 
     def export_frame(
         self,
@@ -40,18 +56,34 @@ class PovRayExporter:
     ) -> Path:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         filepath = self.output_dir / f"render_{frame_index:04d}.pov"
+        positions = particles.positions[: particles.count]
+        filepath.write_text(self.scene(positions, config, frame_index, elapsed_sim_time), encoding="utf-8")
+        return filepath
 
+    def scene(
+        self,
+        positions: np.ndarray,
+        config: SimulationConfig,
+        frame_index: int = 0,
+        elapsed_sim_time: float = 0.0,
+    ) -> str:
+        """Return the complete POV-Ray scene text for one frame."""
         parts = [
             self._header_and_camera_block(frame_index, elapsed_sim_time, config.tank),
             self._environment_block(config.tank),
             self._tank_block(config.tank),
             self._spheres_block(config.spheres, config.tank.y_min),
             self._cylinders_block(config.cylinders),
-            self._boxes_block(config.boxes),
-            self._fluid_block(particles, config.fluid.particle_radius),
+            self._boxes_block(config.boxes, config.tank),
         ]
-        filepath.write_text("".join(parts), encoding="utf-8")
-        return filepath
+        if self.surface == "mesh":
+            parts.append(self._mesh_block(positions, config))
+        else:
+            parts.append(self._fluid_block(positions, config.fluid.particle_radius))
+        text = "".join(parts)
+        if not self.caustics:
+            text = _strip_photons(text)
+        return text
 
     def _header_and_camera_block(
         self,
@@ -61,12 +93,12 @@ class PovRayExporter:
     ) -> str:
         cx, cy, cz = tank.center
         sx, sy, sz = tank.size
-        # Auto-frame the tank at a tight 3/4 cinematic hero angle in 16:9.
-        cam_x = cx + sx * 0.52
-        cam_y = tank.y_min + sy * 1.18
-        cam_z = cz - max(sx * 1.32, sz * 2.6)
-        look_y = tank.y_min + sy * 0.36
-
+        # Auto-frame the whole tank from an elevated 3/4 angle in 16:9.
+        cam_x = cx + sx * 0.42
+        cam_y = tank.y_min + sy * 1.75
+        cam_z = cz - max(sx * 1.70, sz * 3.6)
+        look_x = cx + sx * 0.03
+        look_y = tank.y_min + sy * 0.26
         return (
             f"// Frame {frame_index:04d} | t = {elapsed_sim_time:.4f}s\n"
             '#include "colors.inc"\n'
@@ -74,14 +106,14 @@ class PovRayExporter:
             '#include "glass.inc"\n\n'
             "global_settings {\n"
             "  assumed_gamma 1.0\n"
-            "  max_trace_level 20\n"
+            "  max_trace_level 10\n"
             "  photons { count 120000 autostop 0 jitter 0.4 }\n"
             "}\n\n"
             "camera {\n"
             f"  location <{cam_x:.3f}, {cam_y:.3f}, {cam_z:.3f}>\n"
-            f"  look_at <{cx:.3f}, {look_y:.3f}, {cz:.3f}>\n"
+            f"  look_at <{look_x:.3f}, {look_y:.3f}, {cz:.3f}>\n"
             "  right x * image_width / image_height\n"
-            "  angle 36\n"
+            "  angle 43\n"
             "}\n\n"
         )
 
@@ -104,7 +136,7 @@ class PovRayExporter:
                 "  photons { collect on }\n"
                 "}\n\n"
                 f"light_source {{ <{cx + 2.5:.2f}, 8.5, {cz - 5.0:.2f}> color rgb <1.0, 0.98, 0.95>\n"
-                "  area_light <2.2, 0, 0>, <0, 0, 2.2>, 4, 4 adaptive 1 jitter\n"
+                "  area_light <2.2, 0, 0>, <0, 0, 2.2>, 3, 3 adaptive 0 jitter\n"
                 "  photons { reflection on refraction on }\n"
                 "}\n"
                 f"light_source {{ <{cx - 4.0:.2f}, 6.0, {cz - 3.5:.2f}> color rgb <0.35, 0.38, 0.44> shadowless }}\n\n"
@@ -138,12 +170,11 @@ class PovRayExporter:
             "}\n\n"
             "// Warm overhead studio key light (primary caustic source).\n"
             f"light_source {{ <{cx + 1.8:.2f}, 7.5, {cz - 3.8:.2f}> color rgb <1.25, 1.20, 1.12>\n"
-            "  area_light <2.0, 0, 0>, <0, 0, 2.0>, 5, 5 adaptive 1 jitter\n"
+            "  area_light <2.0, 0, 0>, <0, 0, 2.0>, 3, 3 adaptive 0 jitter\n"
             "  photons { reflection on refraction on }\n"
             "}\n"
             "// Cool cyan-blue rim light from behind to silhouette splashes and glass edges.\n"
             f"light_source {{ <{cx - 2.6:.2f}, 4.8, {cz + 4.2:.2f}> color rgb <0.48, 0.72, 1.00>\n"
-            "  area_light <1.6, 0, 0>, <0, 1.6, 0>, 3, 3 adaptive 1 jitter\n"
             "  shadowless\n"
             "}\n"
             "// Soft front-left fill to preserve metallic detail on obstacles.\n"
@@ -251,13 +282,16 @@ class PovRayExporter:
             )
         return "".join(blocks)
 
-    def _boxes_block(self, boxes: tuple[BoxObstacle, ...]) -> str:
+    def _boxes_block(self, boxes: tuple[BoxObstacle, ...], tank: TankBounds) -> str:
         if not boxes:
             return ""
         blocks = ["// Machined dark-steel deflector blocks\n"]
+        lo = np.array(tank.min_corner) + tank.wall_thickness * 0.5
+        hi = np.array(tank.max_corner) - tank.wall_thickness * 0.5
         for b in boxes:
-            x0, y0, z0 = b.min_corner
-            x1, y1, z1 = b.max_corner
+            # Obstacles may extend into the walls to seal them; draw only the inside part.
+            x0, y0, z0 = np.maximum(b.min_corner, lo)
+            x1, y1, z1 = np.minimum(b.max_corner, hi)
             blocks.append(
                 f"box {{ <{x0:.4f}, {y0:.4f}, {z0:.4f}>, <{x1:.4f}, {y1:.4f}, {z1:.4f}>\n"
                 "  pigment { color rgb <0.18, 0.21, 0.25> }\n"
@@ -274,13 +308,37 @@ class PovRayExporter:
             )
         return "".join(blocks)
 
-    def _fluid_block(self, particles: ParticleSystem, particle_radius: float) -> str:
-        num = particles.count
-        if num == 0:
+    def surface_mesh(self, positions: np.ndarray, config: SimulationConfig):
+        """Reconstruct the fluid surface mesh for ``positions`` (cached reconstructor)."""
+        if self._reconstructor is None:
+            from sph.surface import SurfaceReconstructor
+
+            self._reconstructor = SurfaceReconstructor(config)
+        return self._reconstructor.mesh(positions)
+
+    def _mesh_block(self, positions: np.ndarray, config: SimulationConfig) -> str:
+        mesh = self.surface_mesh(positions, config)
+        if mesh is None:
+            return ""
+        verts = "".join(f"<{x:.4f},{y:.4f},{z:.4f}>," for x, y, z in mesh.vertices)
+        norms = "".join(f"<{x:.3f},{y:.3f},{z:.3f}>," for x, y, z in mesh.normals)
+        faces = "".join(f"<{a},{b},{c}>," for a, b, c in mesh.faces)
+        return (
+            "// Water surface: marching-cubes mesh with Beer-Lambert absorption\n"
+            "mesh2 {\n"
+            f"  vertex_vectors {{ {len(mesh.vertices)}, {verts[:-1]} }}\n"
+            f"  normal_vectors {{ {len(mesh.normals)}, {norms[:-1]} }}\n"
+            f"  face_indices {{ {len(mesh.faces)}, {faces[:-1]} }}\n"
+            + _WATER_MATERIAL
+            + "}\n"
+        )
+
+    def _fluid_block(self, positions: np.ndarray, particle_radius: float) -> str:
+        if len(positions) == 0:
             return ""
 
         blob_radius = particle_radius * self.blob_radius_scale
-        pos = particles.positions[:num]
+        pos = positions
         spheres = [
             f"  sphere {{ <{p[0]:.4f}, {p[1]:.4f}, {p[2]:.4f}>, {blob_radius:.4f}, 1.0 }}\n"
             for p in pos
@@ -290,25 +348,37 @@ class PovRayExporter:
             "// Physical water surface (metaball blob with Beer-Lambert absorption & dispersion)\n"
             "blob {\n"
             f"  threshold {self.blob_threshold:.3f}\n"
-            "  sturm\n"
             + "".join(spheres)
-            + "  pigment { color rgbf <0.90, 0.97, 1.00, 0.94> }\n"
-            "  finish {\n"
-            "    ambient 0.0\n"
-            "    diffuse 0.08\n"
-            "    specular 1.0\n"
-            "    roughness 0.0025\n"
-            "    reflection { 0.04, 0.92 fresnel on }\n"
-            "    conserve_energy\n"
-            "  }\n"
-            "  interior {\n"
-            "    ior 1.333\n"
-            "    dispersion 1.012\n"
-            "    dispersion_samples 7\n"
-            "    fade_distance 0.22\n"
-            "    fade_power 1001\n"
-            "    fade_color <0.03, 0.48, 0.82>\n"
-            "  }\n"
-            "  photons { target reflection on refraction on collect off }\n"
-            "}\n"
+            + "  sturm\n"
+            + _WATER_MATERIAL
+            + "}\n"
         )
+
+
+_WATER_MATERIAL = (
+    "  pigment { color rgbf <0.90, 0.97, 1.00, 0.94> }\n"
+    "  finish {\n"
+    "    ambient 0.0\n"
+    "    diffuse 0.08\n"
+    "    specular 1.0\n"
+    "    roughness 0.0025\n"
+    "    reflection { 0.04, 0.92 fresnel on }\n"
+    "    conserve_energy\n"
+    "  }\n"
+    "  interior {\n"
+    "    ior 1.333\n"
+    "    fade_distance 0.22\n"
+    "    fade_power 1001\n"
+    "    fade_color <0.03, 0.48, 0.82>\n"
+    "  }\n"
+    "  photons { target reflection on refraction on collect off }\n"
+)
+
+
+def _strip_photons(text: str) -> str:
+    """Remove photon-mapping blocks for fast renders without caustics."""
+    import re
+
+    text = re.sub(r"\n  photons \{ count[^}]*\}", "", text)
+    text = re.sub(r"[ \t]*photons \{[^}]*\}\n?", "", text)
+    return text

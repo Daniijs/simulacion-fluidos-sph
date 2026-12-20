@@ -5,6 +5,8 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
+import numpy as np
+
 from sph.config import SimulationConfig
 from sph.particles import ParticleSystem
 
@@ -13,9 +15,31 @@ _VERSION = 9
 _HEADER_NAME = b"SPHFluidSimulation"
 _HEADER_NAME_LEN = 250
 
+# Packed little-endian particle record, identical to struct "<3f3f3f3f3fi3fh7fi".
+_PARTICLE_DTYPE = np.dtype(
+    [
+        ("position", "<f4", 3),
+        ("velocity", "<f4", 3),
+        ("force", "<f4", 3),
+        ("vorticity", "<f4", 3),
+        ("normal", "<f4", 3),
+        ("neighbors", "<i4"),
+        ("uvw", "<f4", 3),
+        ("info", "<i2"),
+        ("age", "<f4"),
+        ("isolation_time", "<f4"),
+        ("viscosity", "<f4"),
+        ("density", "<f4"),
+        ("pressure", "<f4"),
+        ("mass", "<f4"),
+        ("temperature", "<f4"),
+        ("id", "<i4"),
+    ]
+)
+
 
 class RealFlowExporter:
-    """Writes portable little-endian RealFlow `.bin` particle frames directly from NumPy arrays."""
+    """Writes portable little-endian RealFlow `.bin` particle frames (one vectorized write per frame)."""
 
     def __init__(self, output_dir: str | Path, fps: int = 30) -> None:
         self.output_dir = Path(output_dir)
@@ -40,7 +64,17 @@ class RealFlowExporter:
         masses = particles.masses[:num]
         neighbors = particles.neighbor_counts[:num]
 
-        particle_struct = struct.Struct("<3f3f3f3f3fi3fh7fi")
+        records = np.zeros(num, dtype=_PARTICLE_DTYPE)
+        records["position"] = pos
+        records["velocity"] = vel
+        records["force"] = forces
+        records["normal"] = (0.0, 0.0, 1.0)
+        records["neighbors"] = neighbors
+        records["viscosity"] = config.fluid.viscosity
+        records["density"] = densities
+        records["pressure"] = pressures
+        records["mass"] = masses
+        records["id"] = np.arange(num)
 
         with filepath.open("wb") as f:
             self._write_header(
@@ -50,28 +84,7 @@ class RealFlowExporter:
                 particle_radius=config.fluid.particle_radius,
                 elapsed_sim_time=elapsed_sim_time,
             )
-
-            for i in range(num):
-                f.write(
-                    particle_struct.pack(
-                        float(pos[i, 0]), float(pos[i, 1]), float(pos[i, 2]),
-                        float(vel[i, 0]), float(vel[i, 1]), float(vel[i, 2]),
-                        float(forces[i, 0]), float(forces[i, 1]), float(forces[i, 2]),
-                        0.0, 0.0, 0.0,  # vorticity
-                        0.0, 0.0, 1.0,  # normal
-                        int(neighbors[i]),
-                        0.0, 0.0, 0.0,  # UVW texture coords
-                        0,  # info bits
-                        0.0,  # age
-                        0.0,  # isolation time
-                        config.fluid.viscosity,
-                        float(densities[i]),
-                        float(pressures[i]),
-                        float(masses[i]),
-                        0.0,  # temperature
-                        i,  # particle ID
-                    )
-                )
+            f.write(records.tobytes())
 
             # End-of-file trailer (no additional RealFlow data blocks).
             f.write(struct.pack("<i2B", 0, 0, 0))
