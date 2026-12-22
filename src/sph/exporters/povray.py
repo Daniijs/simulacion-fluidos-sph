@@ -75,7 +75,11 @@ class PovRayExporter:
         """Return the complete POV-Ray scene text for one frame."""
         if config.glass is not None:  # drinks scenes have their own studio set
             text = self._header_and_camera_block(frame_index, elapsed_sim_time, config)
-            text += studio_scene(config, bodies) + self._mesh_block(positions, config, bodies)
+            text += studio_scene(config, bodies)
+            if self.surface == "mesh":
+                text += self._mesh_block(positions, config, bodies)
+            else:
+                text += self._fluid_block(positions, config.fluid.particle_radius, WHISKY_MATERIAL, digits=6)
             return text if self.caustics else _strip_photons(text)
         parts = [
             self._header_and_camera_block(frame_index, elapsed_sim_time, config),
@@ -419,14 +423,16 @@ class PovRayExporter:
                 )
         return "".join(parts)
 
-    def _fluid_block(self, positions: np.ndarray, particle_radius: float) -> str:
+    def _fluid_block(
+        self, positions: np.ndarray, particle_radius: float, material: str | None = None, digits: int = 4
+    ) -> str:
         if len(positions) == 0:
             return ""
 
         blob_radius = particle_radius * self.blob_radius_scale
         pos = positions
         spheres = [
-            f"  sphere {{ <{p[0]:.4f}, {p[1]:.4f}, {p[2]:.4f}>, {blob_radius:.4f}, 1.0 }}\n"
+            f"  sphere {{ <{p[0]:.{digits}f}, {p[1]:.{digits}f}, {p[2]:.{digits}f}>, {blob_radius:.{digits}f}, 1.0 }}\n"
             for p in pos
         ]
 
@@ -436,7 +442,7 @@ class PovRayExporter:
             f"  threshold {self.blob_threshold:.3f}\n"
             + "".join(spheres)
             + "  sturm\n"
-            + _WATER_MATERIAL
+            + (material or _WATER_MATERIAL)
             + "}\n"
         )
 

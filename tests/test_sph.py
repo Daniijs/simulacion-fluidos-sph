@@ -271,7 +271,9 @@ class TestScenesAndExporters(unittest.TestCase):
                 self.assertIn("blob {", pov_text)
                 self.assertIn("fade_power 1001", pov_text)
                 self.assertNotIn("photons", pov_text)
-                self.assertEqual("// Nozzle" in pov_text, cfg.emitter is not None)
+                # Drinks are poured from outside the picture, so they show no nozzle.
+                self.assertEqual("// Nozzle" in pov_text, cfg.emitter is not None and cfg.glass is None)
+                self.assertEqual("// Tumbler" in pov_text, cfg.glass is not None)
                 # Components must precede modifiers such as `sturm` (POV-Ray grammar).
                 self.assertLess(pov_text.index("sphere {", pov_text.index("blob {")), pov_text.index("sturm"))
 
