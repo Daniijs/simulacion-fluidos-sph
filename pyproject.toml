@@ -36,6 +36,7 @@ all = [
 sph-sim = "sph.cli:main"
 sph-render = "sph.render:main"
 sph-video = "sph.exporters.video:main"
+sph-plot = "sph.plots:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

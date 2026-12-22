@@ -32,7 +32,7 @@ stable, and produces a reproducible, tested pipeline from physics to final video
 - **Continuous jet emitter**: layers leave the nozzle at their exact emission time (not at the next substep), so the stream keeps a uniform spacing instead of pulsing. The sphere's stand is a real obstacle the water flows around, not just part of the picture.
 - **Surface reconstruction**: particles → trilinear splat → FFT kernel smoothing → marching cubes, ~0.1 s/frame. Isolated spray particles are rendered as droplets. Meshes can be exported as OBJ for Blender.
 - **Decoupled pipeline**: simulate once into a compact particle cache, then render (resumable) as many times as needed with different looks.
-- **Tested & linted in CI**: 23 tests, including NumPy-vs-Numba equivalence, momentum conservation, PBF incompressibility, neighbor search vs brute force and binary export formats.
+- **Tested & linted in CI**: 24 tests, including NumPy-vs-Numba equivalence, momentum conservation, PBF incompressibility, neighbor search vs brute force and binary export formats.
 
 ## Pipeline
 
@@ -45,7 +45,33 @@ flowchart LR
     D --> E[POV-Ray scene<br/>glass, Beer-Lambert water]
     E --> F[PNG frames] --> G[FFmpeg<br/>MP4 / GIF]
     D -.-> O[OBJ meshes]
+    C -.-> P[sph-plot<br/>snapshot sheets]
 ```
+
+## Scenarios
+
+The same engine runs every scene; only the preset changes. Each sheet below is
+drawn straight from the particle cache with `sph-plot`: every particle projected
+from the front and from above, coloured by speed on one shared scale, with the
+obstacles in grey.
+
+**Water jet** (`--scene jet`). A 7.5 cm jet falls 0.4 m onto the top of a sphere,
+splits into a bell-shaped sheet, reaches both ends of the 1.9 m tank in about a
+second and settles once the flow stops. The top view shows the bell as a ring of
+fast particles around the impact.
+
+![Snapshots of the water-jet scene](media/jet_snapshots.png)
+
+**Compact jet** (`--scene jet-compact`). The first version of the jet scene: a
+thinner jet lands off the sphere's crown, so the sheet runs mostly to one side
+of a smaller tank.
+
+![Snapshots of the compact jet scene](media/jet_compact_snapshots.png)
+
+**Dam break** (`--scene dam-break`). A 0.9 m-high water column collapses, splits around
+two pillars and overtops a weir.
+
+![Snapshots of the dam-break scene](media/dam_break_snapshots.png)
 
 ## The physics in one screen
 
@@ -119,6 +145,9 @@ sph-render --width 1280 --height 720
 
 # 3. Assemble the video and a README-sized GIF
 sph-video --input-dir output/frames --output dam_break.mp4 --gif demo.gif
+
+# 4. Snapshot sheet of the cache (needs the viz extra)
+sph-plot --times 0.1,0.3,0.6,1,1.5,3 --out dam_break_snapshots.png
 ```
 
 Other options: `--solver wcsph`, `--backend numpy`, `--scene jet|jet-compact|cascade|classic`,
@@ -140,6 +169,7 @@ src/sph/
 ├── simulation.py       # Frame loop, solver/backend selection, exporters
 ├── surface.py          # Splat + FFT smoothing + marching cubes
 ├── render.py           # sph-render: cache -> POV-Ray -> PNG
+├── plots.py            # sph-plot: side/top snapshot sheets of a cache
 ├── cli.py              # sph-sim
 └── exporters/          # Particle cache, POV-Ray scenes, RealFlow .bin, FFmpeg video
 benchmarks/             # Backend benchmark incl. the original loop solver

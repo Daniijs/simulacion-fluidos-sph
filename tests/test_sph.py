@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import struct
 import tempfile
 import unittest
@@ -372,6 +373,20 @@ class TestEmitters(unittest.TestCase):
         x, _, z = sim.particles.positions[0]
         self.assertGreaterEqual(np.hypot(x - cx, z - cz), stand.radius)
         self.assertGreaterEqual(sim.particles.velocities[0, 0], 0.0)
+
+    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "needs matplotlib")
+    def test_snapshot_sheet_from_cache(self) -> None:
+        from sph.plots import snapshot_sheet
+
+        cfg = scene_preset("jet")
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            sim = FluidSimulation(cfg, exporters=[CacheExporter(cache)])
+            for frame in range(4):
+                sim.step_frame(frame)
+            out = snapshot_sheet(cache, [0.02, 0.06], Path(tmp) / "sheet.png", dpi=40)
+            self.assertTrue(out.exists())
+            self.assertGreater(out.stat().st_size, 1000)
 
     def test_dam_break_block_generation(self) -> None:
         cfg = scene_preset("dam-break")
