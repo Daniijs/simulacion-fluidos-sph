@@ -12,6 +12,7 @@ surface reconstruction and an offline **POV-Ray** rendering pipeline.
 ![Water jet onto a sphere, rendered with POV-Ray](media/demo.gif)
 
 ▶ Full videos (MP4): [**water jet**](media/jet.mp4) (52,000 particles, 6.5 s of physics, half speed) ·
+[**compact jet**](media/jet_compact.mp4) (20,000 particles, the first, off-centre version of the jet scene) ·
 [**dam break**](media/dam_break.mp4) (15,400 particles, 3 s) · ray-traced frame by frame
 
 It started as a university assignment on fluid dynamics (a per-particle Python
@@ -120,7 +121,7 @@ sph-render --width 1280 --height 720
 sph-video --input-dir output/frames --output dam_break.mp4 --gif demo.gif
 ```
 
-Other options: `--solver wcsph`, `--backend numpy`, `--scene jet|cascade|classic`,
+Other options: `--solver wcsph`, `--backend numpy`, `--scene jet|jet-compact|cascade|classic`,
 `--export cache pov realflow`, `sph-render --caustics` (photon mapping) and
 `sph-render --obj-dir output/meshes` (fluid surface as OBJ, one file per frame).
 
