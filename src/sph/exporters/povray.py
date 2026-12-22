@@ -32,6 +32,7 @@ class PovRayExporter:
         preset: str = "light",
         surface: str = "mesh",
         caustics: bool = False,
+        droplets: bool = True,
         blob_radius_scale: float = 4.2,
         blob_threshold: float = 0.32,
     ) -> None:
@@ -43,6 +44,7 @@ class PovRayExporter:
         self.preset = preset
         self.surface = surface
         self.caustics = caustics
+        self.droplets = droplets
         self.blob_radius_scale = blob_radius_scale
         self.blob_threshold = blob_threshold
         self._reconstructor = None
@@ -69,12 +71,13 @@ class PovRayExporter:
     ) -> str:
         """Return the complete POV-Ray scene text for one frame."""
         parts = [
-            self._header_and_camera_block(frame_index, elapsed_sim_time, config.tank),
+            self._header_and_camera_block(frame_index, elapsed_sim_time, config),
             self._environment_block(config.tank),
             self._tank_block(config.tank),
             self._spheres_block(config.spheres, config.tank.y_min),
             self._cylinders_block(config.cylinders),
             self._boxes_block(config.boxes, config.tank),
+            self._nozzle_block(config),
         ]
         if self.surface == "mesh":
             parts.append(self._mesh_block(positions, config))
@@ -89,16 +92,18 @@ class PovRayExporter:
         self,
         frame_index: int,
         elapsed_sim_time: float,
-        tank: TankBounds,
+        config: SimulationConfig,
     ) -> str:
+        tank = config.tank
         cx, cy, cz = tank.center
         sx, sy, sz = tank.size
-        # Auto-frame the whole tank from an elevated 3/4 angle in 16:9.
-        cam_x = cx + sx * 0.42
-        cam_y = tank.y_min + sy * 1.75
-        cam_z = cz - max(sx * 1.70, sz * 3.6)
-        look_x = cx + sx * 0.03
-        look_y = tank.y_min + sy * 0.26
+        if config.camera is not None:
+            cam, look, angle = config.camera.location, config.camera.look_at, config.camera.angle
+        else:
+            # Auto-frame the whole tank from an elevated 3/4 angle in 16:9.
+            cam = (cx + sx * 0.42, tank.y_min + sy * 1.75, cz - max(sx * 1.70, sz * 3.6))
+            look = (cx + sx * 0.03, tank.y_min + sy * 0.26, cz)
+            angle = 43.0
         return (
             f"// Frame {frame_index:04d} | t = {elapsed_sim_time:.4f}s\n"
             '#include "colors.inc"\n'
@@ -110,10 +115,10 @@ class PovRayExporter:
             "  photons { count 120000 autostop 0 jitter 0.4 }\n"
             "}\n\n"
             "camera {\n"
-            f"  location <{cam_x:.3f}, {cam_y:.3f}, {cam_z:.3f}>\n"
-            f"  look_at <{look_x:.3f}, {look_y:.3f}, {cz:.3f}>\n"
+            f"  location <{cam[0]:.3f}, {cam[1]:.3f}, {cam[2]:.3f}>\n"
+            f"  look_at <{look[0]:.3f}, {look[1]:.3f}, {look[2]:.3f}>\n"
             "  right x * image_width / image_height\n"
-            "  angle 43\n"
+            f"  angle {angle:.1f}\n"
             "}\n\n"
         )
 
@@ -308,30 +313,81 @@ class PovRayExporter:
             )
         return "".join(blocks)
 
-    def surface_mesh(self, positions: np.ndarray, config: SimulationConfig):
-        """Reconstruct the fluid surface mesh for ``positions`` (cached reconstructor)."""
+    def _nozzle_block(self, config: SimulationConfig) -> str:
+        """Chrome pipe the emitter's jet comes out of, running up out of frame."""
+        emitter = config.emitter
+        if emitter is None:
+            return ""
+        s = config.fluid.particle_spacing
+        tip = np.asarray(emitter.position, dtype=float)
+        up = -np.asarray(emitter.velocity, dtype=float)
+        up /= np.linalg.norm(up)
+        mouth = tip - up * 0.8 * s  # the meshed jet starts about one spacing below the emitter
+        top = tip + up * (config.tank.size[1] + 1.5)
+        r_in = emitter.column_radius + 0.6 * s
+        r_out = r_in + 0.014
+        r_lip = r_out + 0.008
+
+        def v(p):
+            return f"<{p[0]:.4f}, {p[1]:.4f}, {p[2]:.4f}>"
+
+        lip_top = mouth + up * 0.03
+        return (
+            "// Nozzle\n"
+            "difference {\n"
+            "  union {\n"
+            f"    cylinder {{ {v(mouth)}, {v(top)}, {r_out:.4f} }}\n"
+            f"    cylinder {{ {v(mouth)}, {v(lip_top)}, {r_lip:.4f} }}\n"
+            "  }\n"
+            f"  cylinder {{ {v(mouth - up * 0.01)}, {v(top + up * 0.01)}, {r_in:.4f} }}\n"
+            "  pigment { color rgb <0.42, 0.44, 0.47> }\n"
+            "  finish { ambient 0.04 diffuse 0.55 specular 0.80 roughness 0.015 metallic\n"
+            "           reflection { 0.10, 0.30 fresnel on } }\n"
+            "}\n\n"
+        )
+
+    def _surface_reconstructor(self, config: SimulationConfig):
         if self._reconstructor is None:
             from sph.surface import SurfaceReconstructor
 
             self._reconstructor = SurfaceReconstructor(config)
-        return self._reconstructor.mesh(positions)
+        return self._reconstructor
+
+    def surface_mesh(self, positions: np.ndarray, config: SimulationConfig):
+        """Reconstruct the fluid surface mesh for ``positions`` (cached reconstructor)."""
+        return self._surface_reconstructor(config).mesh(positions)
 
     def _mesh_block(self, positions: np.ndarray, config: SimulationConfig) -> str:
-        mesh = self.surface_mesh(positions, config)
-        if mesh is None:
+        if len(positions) == 0:
             return ""
-        verts = "".join(f"<{x:.4f},{y:.4f},{z:.4f}>," for x, y, z in mesh.vertices)
-        norms = "".join(f"<{x:.3f},{y:.3f},{z:.3f}>," for x, y, z in mesh.normals)
-        faces = "".join(f"<{a},{b},{c}>," for a, b, c in mesh.faces)
-        return (
-            "// Water surface: marching-cubes mesh with Beer-Lambert absorption\n"
-            "mesh2 {\n"
-            f"  vertex_vectors {{ {len(mesh.vertices)}, {verts[:-1]} }}\n"
-            f"  normal_vectors {{ {len(mesh.normals)}, {norms[:-1]} }}\n"
-            f"  face_indices {{ {len(mesh.faces)}, {faces[:-1]} }}\n"
-            + _WATER_MATERIAL
-            + "}\n"
-        )
+        rec = self._surface_reconstructor(config)
+        phi = rec.field(positions)
+        mesh = rec.mesh(positions, field=phi)
+        parts = []
+        if mesh is not None:
+            verts = "".join(f"<{x:.4f},{y:.4f},{z:.4f}>," for x, y, z in mesh.vertices)
+            norms = "".join(f"<{x:.3f},{y:.3f},{z:.3f}>," for x, y, z in mesh.normals)
+            faces = "".join(f"<{a},{b},{c}>," for a, b, c in mesh.faces)
+            parts.append(
+                "// Water surface: marching-cubes mesh with Beer-Lambert absorption\n"
+                "mesh2 {\n"
+                f"  vertex_vectors {{ {len(mesh.vertices)}, {verts[:-1]} }}\n"
+                f"  normal_vectors {{ {len(mesh.normals)}, {norms[:-1]} }}\n"
+                f"  face_indices {{ {len(mesh.faces)}, {faces[:-1]} }}\n" + _WATER_MATERIAL + "}\n"
+            )
+        if self.droplets:
+            spray = positions[rec.spray_mask(positions, phi)]
+            if len(spray):
+                # Small clear drops without refraction: refractive ones multiply the render time.
+                r = 0.36 * config.fluid.particle_spacing
+                # Top-level objects (not a union) so POV-Ray's bounding hierarchy covers them.
+                tail = f"{r:.4f} material {{ Spray }} no_shadow }}\n"
+                drops = "".join(f"sphere {{ <{x:.4f},{y:.4f},{z:.4f}>, " + tail for x, y, z in spray)
+                parts.append(
+                    "// Spray: isolated drops away from the meshed fluid\n"
+                    "#declare Spray = material { texture {\n" + _SPRAY_MATERIAL + "} }\n" + drops
+                )
+        return "".join(parts)
 
     def _fluid_block(self, positions: np.ndarray, particle_radius: float) -> str:
         if len(positions) == 0:
@@ -372,6 +428,12 @@ _WATER_MATERIAL = (
     "    fade_color <0.03, 0.48, 0.82>\n"
     "  }\n"
     "  photons { target reflection on refraction on collect off }\n"
+)
+
+
+_SPRAY_MATERIAL = (
+    "  pigment { color rgbf <0.88, 0.96, 1.00, 0.80> }\n"
+    "  finish { ambient 0.0 diffuse 0.10 specular 1.0 roughness 0.003 reflection { 0.05, 0.60 fresnel on } }\n"
 )
 
 

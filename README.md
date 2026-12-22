@@ -9,9 +9,10 @@ solvers (**Position Based Fluids** and **weakly compressible SPH**), a NumPy
 reference implementation plus a **multi-core Numba backend**, marching-cubes
 surface reconstruction and an offline **POV-Ray** rendering pipeline.
 
-![Dam break rendered with POV-Ray](media/demo.gif)
+![Water jet onto a sphere, rendered with POV-Ray](media/demo.gif)
 
-▶ [Full 720p video (MP4)](media/dam_break.mp4) · 15,400 particles · 3 s of physics · ray-traced frame by frame
+▶ Full videos (MP4): [**water jet**](media/jet.mp4) (20,000 particles, 5 s of physics, half speed) ·
+[**dam break**](media/dam_break.mp4) (15,400 particles, 3 s) · ray-traced frame by frame
 
 It started as a university assignment on fluid dynamics (a per-particle Python
 loop that needed ~23 minutes for a 3-second clip with 3,500 particles). This
@@ -27,9 +28,10 @@ stable, and produces a reproducible, tested pipeline from physics to final video
   - Neighbor search is a sorted **cell list built with array operations only**: every interacting pair is produced once, no per-particle Python loop.
   - Pair forces are applied with opposite signs (Newton's third law), so internal forces **conserve momentum to machine precision** (tested).
   - An optional **Numba** backend runs the same equations as compiled, `prange`-parallel gather loops: **~80× faster** than the original loop solver.
-- **Surface reconstruction**: particles → trilinear splat → FFT kernel smoothing → marching cubes, ~0.1 s/frame. Meshes can be exported as OBJ for Blender.
+- **Continuous jet emitter**: layers leave the nozzle at their exact emission time (not at the next substep), so the stream keeps a uniform spacing instead of pulsing.
+- **Surface reconstruction**: particles → trilinear splat → FFT kernel smoothing → marching cubes, ~0.1 s/frame. Isolated spray particles are rendered as droplets. Meshes can be exported as OBJ for Blender.
 - **Decoupled pipeline**: simulate once into a compact particle cache, then render (resumable) as many times as needed with different looks.
-- **Tested & linted in CI**: 19 tests, including NumPy-vs-Numba equivalence, momentum conservation, PBF incompressibility, neighbor search vs brute force and binary export formats.
+- **Tested & linted in CI**: 22 tests, including NumPy-vs-Numba equivalence, momentum conservation, PBF incompressibility, neighbor search vs brute force and binary export formats.
 
 ## Pipeline
 
@@ -91,6 +93,10 @@ A few problems that were more interesting than they first looked:
 
   ![WCSPH vs PBF on a resting water column](media/solver_comparison.png)
 
+- **The jet opened into a cone.** A free jet should stay a column and thin out as it accelerates; mine widened from 5 to 12 cm in a 40 cm fall. Two separate causes, found by measuring the radius and lateral speed of the falling particles:
+  1. PBF's artificial pressure term $s_{\text{corr}}$ is purely repulsive. Inside a pool it prevents clustering, but a free jet has no surface tension to balance it, so it pushes the stream apart. The jet scene turns it off.
+  2. Emitted exactly at rest density, the jet sat right at the threshold of PBF's one-sided density constraint, which flickered on and off and kicked particles sideways (with 1 solver iteration the effect vanished, which gave it away). Emitting 10% below rest density removes it; this is now the default and is covered by a test.
+
 - **Rendering cost.** The original metaball shader (thousands of blob components, `sturm`, dispersion, 120k photons) was still running after 10 minutes on a single 640×360 frame, and the exporter wrote invalid POV-Ray syntax (`sturm` before the blob components). Reconstructing a triangle mesh and making caustics optional brought a 720p frame down to ~30 s.
 
 ## Quick start
@@ -104,6 +110,8 @@ pip install -e ".[all]"          # numpy + numba, scikit-image, matplotlib, pyte
 ```bash
 # 1. Simulate the dam break into output/cache (about 1.5 min with Numba)
 sph-sim --scene dam-break --frames 300
+#    ...or the water jet (about 4.5 min; render it with --width 960 --height 960)
+sph-sim --scene jet --frames 300
 
 # 2. Ray-trace frames (resumable; --frames 0:50 for a quick look, --preset dark for a studio look)
 sph-render --width 1280 --height 720
@@ -112,7 +120,7 @@ sph-render --width 1280 --height 720
 sph-video --input-dir output/frames --output dam_break.mp4 --gif demo.gif
 ```
 
-Other options: `--solver wcsph`, `--backend numpy`, `--scene cascade|classic`,
+Other options: `--solver wcsph`, `--backend numpy`, `--scene jet|cascade|classic`,
 `--export cache pov realflow`, `sph-render --caustics` (photon mapping) and
 `sph-render --obj-dir output/meshes` (fluid surface as OBJ, one file per frame).
 
@@ -127,7 +135,7 @@ src/sph/
 ├── pbf.py              # Position Based Fluids, NumPy reference + Numba driver
 ├── solver_numba.py     # Compiled, parallel kernels (cell list traversal)
 ├── collisions.py       # Tank, sphere, cylinder and box collision projection
-├── emitter.py          # Dam-break block and circular jet emitter
+├── emitter.py          # Dam-break block and continuous jet emitter
 ├── simulation.py       # Frame loop, solver/backend selection, exporters
 ├── surface.py          # Splat + FFT smoothing + marching cubes
 ├── render.py           # sph-render: cache -> POV-Ray -> PNG

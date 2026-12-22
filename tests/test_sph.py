@@ -18,6 +18,7 @@ from sph.collisions import (
     resolve_tank_collisions,
 )
 from sph.config import (
+    SCENE_PRESETS,
     BoxObstacle,
     CylinderObstacle,
     FluidConfig,
@@ -240,7 +241,7 @@ class TestPBF(unittest.TestCase):
 
 class TestScenesAndExporters(unittest.TestCase):
     def test_all_scene_presets_and_exporters(self) -> None:
-        for name in ("dam-break", "cascade", "classic"):
+        for name in SCENE_PRESETS:
             cfg = replace(scene_preset(name), total_frames=2, substeps=1)
             with tempfile.TemporaryDirectory() as tmp:
                 sim = FluidSimulation(
@@ -260,6 +261,7 @@ class TestScenesAndExporters(unittest.TestCase):
                 self.assertIn("blob {", pov_text)
                 self.assertIn("fade_power 1001", pov_text)
                 self.assertNotIn("photons", pov_text)
+                self.assertEqual("// Nozzle" in pov_text, cfg.emitter is not None)
                 # Components must precede modifiers such as `sturm` (POV-Ray grammar).
                 self.assertLess(pov_text.index("sphere {", pov_text.index("blob {")), pov_text.index("sturm"))
 
@@ -296,6 +298,18 @@ class TestScenesAndExporters(unittest.TestCase):
         top = mesh.vertices[:, 1] > hi[1]
         self.assertGreater(float(mesh.normals[top, 1].mean()), 0.8)
 
+    @unittest.skipUnless(HAS_SKIMAGE, "scikit-image not installed")
+    def test_isolated_particles_are_spray_and_block_is_not(self) -> None:
+        from sph.surface import SurfaceReconstructor
+
+        cfg = small_tank_config()
+        block, _ = generate_fluid_block(cfg.initial_block, cfg.fluid)
+        drop = np.array([[0.0, cfg.tank.y_max - 0.1, 0.0]], dtype=np.float32)
+        pos = np.vstack([block, drop])
+        spray = SurfaceReconstructor(cfg).spray_mask(pos)
+        self.assertTrue(spray[-1])
+        self.assertFalse(spray[:-1].any())
+
 
 class TestEmitters(unittest.TestCase):
     def test_estimate_matches_emitted_count(self) -> None:
@@ -303,6 +317,39 @@ class TestEmitters(unittest.TestCase):
         emitter = CircularLayerEmitter(cfg.emitter, cfg.fluid)
         layer_pos, _ = emitter.generate_layer()
         self.assertEqual(emitter.estimate_total_particles(), layer_pos.shape[0] * cfg.emitter.total_layers)
+
+    def test_layers_are_evenly_spaced_whatever_the_substep(self) -> None:
+        cfg = scene_preset("jet")
+        emitter_cfg = replace(cfg.emitter, axial_jitter=0.0, total_layers=40)
+        speed = float(np.linalg.norm(emitter_cfg.velocity))
+        for dt in (0.0013, 0.0021, 0.0050):  # none divides the emission interval
+            particles = ParticleSystem(initial_capacity=4096)
+            emitter = CircularLayerEmitter(emitter_cfg, cfg.fluid)
+            centers = []
+            while emitter.layers_emitted < emitter_cfg.total_layers:
+                before = particles.count
+                emitter.step(particles, dt)
+                if particles.count > before:
+                    centers.append(before)  # first particle of a layer is its center
+                # Ballistic advance without gravity: spacing must stay v * interval.
+                particles.positions[: particles.count] += particles.velocities[: particles.count] * dt
+            y = particles.positions[centers, 1]
+            np.testing.assert_allclose(np.diff(y), speed * emitter.layer_interval, rtol=1e-3)
+
+    def test_free_jet_stays_a_coherent_column(self) -> None:
+        cfg = replace(scene_preset("jet"), spheres=())
+        sim = FluidSimulation(cfg)
+        for frame in range(24):
+            sim.step_frame(frame)
+        n = sim.particles.count
+        pos, vel = sim.particles.positions[:n], sim.particles.velocities[:n]
+        falling = (pos[:, 1] > 0.3) & (vel[:, 1] < -1.5)
+        ex, _, ez = cfg.emitter.position
+        radius = np.hypot(pos[falling, 0] - ex, pos[falling, 2] - ez)
+        self.assertGreater(falling.sum(), 500)
+        # No sideways spray, and the column does not open up into a cone.
+        self.assertLess(np.hypot(vel[falling, 0], vel[falling, 2]).mean(), 0.05)
+        self.assertLess(radius.max(), cfg.emitter.column_radius + cfg.fluid.particle_spacing)
 
     def test_dam_break_block_generation(self) -> None:
         cfg = scene_preset("dam-break")

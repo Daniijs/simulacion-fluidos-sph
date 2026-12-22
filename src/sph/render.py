@@ -36,6 +36,7 @@ def render_frames(
     width: int = 1280,
     height: int = 720,
     antialias: float = 0.3,
+    aa_depth: int = 3,
     keep_pov: bool = False,
     obj_dir: Path | None = None,
 ) -> None:
@@ -59,7 +60,7 @@ def render_frames(
                 (obj_dir / f"fluid_{frame:04d}.obj").write_text(mesh.to_obj(), encoding="utf-8")
         cmd = ["povray", f"+I{pov}", f"+O{png}", f"+W{width}", f"+H{height}", "-D", "+FN"]
         if antialias > 0:
-            cmd.append(f"+A{antialias}")
+            cmd += [f"+A{antialias}", f"+R{aa_depth}"]
         result = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if result.returncode != 0 or not png.exists():
             raise RuntimeError(f"POV-Ray failed on frame {frame}:\n{result.stderr[-2000:]}")
@@ -81,6 +82,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--antialias", type=float, default=0.3, help="POV-Ray AA threshold (0 disables).")
+    parser.add_argument("--aa-depth", type=int, default=3, help="AA supersampling depth (2 is ~15%% faster).")
     parser.add_argument("--keep-pov", action="store_true", help="Keep the generated .pov scene files.")
     parser.add_argument("--obj-dir", type=Path, default=None, help="Also write the fluid mesh of each frame as OBJ.")
     return parser
@@ -94,7 +96,7 @@ def main(argv: list[str] | None = None) -> None:
     exporter = PovRayExporter(args.out, preset=args.preset, surface=args.surface, caustics=args.caustics)
     render_frames(
         args.cache, args.out, frames, exporter,
-        width=args.width, height=args.height, antialias=args.antialias,
+        width=args.width, height=args.height, antialias=args.antialias, aa_depth=args.aa_depth,
         keep_pov=args.keep_pov, obj_dir=args.obj_dir,
     )
 

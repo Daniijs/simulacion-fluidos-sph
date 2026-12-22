@@ -145,7 +145,11 @@ class EmitterConfig:
     column_radius: float = 0.14
     total_layers: int = 25
     layer_rotation_step: float = math.pi / 8.0
-    interval_scale: float = 0.95
+    # Layer spacing in particle spacings. Slightly above 1 keeps the free jet
+    # just under rest density: at (or above) rest density the PBF constraint
+    # flickers on and off inside the jet and kicks particles sideways.
+    interval_scale: float = 1.1
+    axial_jitter: float = 0.0  # random offset along the jet axis, in particle spacings
 
 
 @dataclass(frozen=True)
@@ -156,6 +160,15 @@ class InitialBlockConfig:
     max_corner: tuple[float, float, float]
     initial_velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
     jitter_ratio: float = 0.08
+
+
+@dataclass(frozen=True)
+class CameraConfig:
+    """Fixed render camera; scenes without one are framed automatically."""
+
+    location: tuple[float, float, float]
+    look_at: tuple[float, float, float]
+    angle: float = 40.0
 
 
 @dataclass(frozen=True)
@@ -170,6 +183,9 @@ class SimulationConfig:
     boxes: tuple[BoxObstacle, ...] = ()
     emitter: EmitterConfig | None = None
     initial_block: InitialBlockConfig | None = None
+    camera: CameraConfig | None = None
+    surface_kernel_radius: float = 2.0  # surface-meshing kernel, in particle spacings
+    surface_iso_level: float = 0.5  # lower values also mesh thin sheets and streams
     gravity: tuple[float, float, float] = (0.0, -9.81, 0.0)
     solver: str = "pbf"
     pbf: PBFConfig = PBFConfig()
@@ -307,7 +323,57 @@ def classic_config() -> SimulationConfig:
     )
 
 
+def jet_config() -> SimulationConfig:
+    """Continuous vertical jet from a nozzle onto a sphere, filling a small tank.
+
+    The nozzle speed is chosen so the stream at most doubles its particle
+    spacing before impact (it accelerates from 2.2 to ~3.6 m/s), which keeps
+    the column continuous instead of breaking into separate layers.
+    """
+    s = 0.015
+    return SimulationConfig(
+        name="jet",
+        fluid=FluidConfig(
+            particle_spacing=s,
+            particle_radius=0.6 * s,
+            smoothing_radius=2.25 * s,
+            viscosity=1.0,
+            speed_of_sound=40.0,
+        ),
+        tank=TankBounds(
+            x_min=-0.55,
+            x_max=0.55,
+            y_min=0.0,
+            y_max=1.25,
+            z_min=-0.36,
+            z_max=0.36,
+            wall_thickness=0.02,
+            restitution=0.2,
+            friction=0.95,
+        ),
+        spheres=(SphereObstacle(center=(-0.10, 0.40, 0.0), radius=0.19, restitution=0.05, friction=0.99),),
+        emitter=EmitterConfig(
+            position=(-0.065, 1.08, 0.025),
+            velocity=(0.0, -2.2, 0.0),
+            column_radius=0.05,
+            total_layers=550,  # 550 * 1.1 s / 2.2 m/s = 4.1 s of flow
+            layer_rotation_step=0.61,
+            axial_jitter=0.3,
+        ),
+        # No artificial pressure: s_corr is purely repulsive and, with no surface
+        # tension to balance it, it blows the free jet open into a cone.
+        pbf=PBFConfig(substeps=8, scorr_k=0.0),
+        frame_time=1.0 / 60.0,
+        total_frames=330,
+        surface_kernel_radius=2.5,  # smoother free jet
+        surface_iso_level=0.3,  # also mesh the sheet that leaves the sphere
+        camera=CameraConfig(location=(0.80, 0.85, -2.05), look_at=(-0.03, 0.50, 0.0), angle=39.0),
+        initial_capacity=25000,
+    )
+
+
 SCENE_PRESETS = {
+    "jet": jet_config,
     "dam-break": dam_break_config,
     "cascade": cascade_config,
     "classic": classic_config,

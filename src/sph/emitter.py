@@ -37,19 +37,32 @@ def generate_fluid_block(
 
 
 class CircularLayerEmitter:
-    """Emits circular discs of particles with progressive angular rotation per layer."""
+    """Nozzle that emits circular discs of particles, giving a continuous jet.
+
+    Layers are due every ``spacing / speed`` seconds. Simulation substeps do not
+    line up with that interval, so each layer is placed where it would be at the
+    start of the substep had it left the nozzle exactly on time (slightly
+    upstream, inside the nozzle, when it is due later in the substep). The jet
+    therefore keeps a uniform particle spacing instead of pulsing at the
+    substep rate. Each layer is rotated a little to avoid stacking particles in
+    straight lines.
+    """
 
     def __init__(self, emitter: EmitterConfig, fluid: FluidConfig) -> None:
         self.emitter = emitter
         self.fluid = fluid
         self.layers_emitted = 0
 
-        speed = float(np.linalg.norm(emitter.velocity))
+        velocity = np.asarray(emitter.velocity, dtype=np.float64)
+        speed = float(np.linalg.norm(velocity))
         if speed <= 0.0:
             raise ValueError("Emitter velocity magnitude must be positive")
 
+        self.velocity = velocity
         self.layer_interval = (fluid.particle_spacing / speed) * emitter.interval_scale
-        self._time_since_last_layer = self.layer_interval
+        self._clock = 0.0  # simulation time at the start of the current substep
+        self._next_due = 0.0  # time at which the next layer leaves the nozzle
+        self._rng = np.random.default_rng(1234)
 
     def generate_layer(self, theta_offset: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
         """Return `(positions, velocities)` arrays for one circular particle layer."""
@@ -76,20 +89,24 @@ class CircularLayerEmitter:
         return positions, velocities
 
     def step(self, particles: ParticleSystem, dt: float) -> bool:
-        """Emit a new layer into `particles` if the emission interval has elapsed."""
+        """Emit every layer due during the substep ``[clock, clock + dt)``."""
         emitted = False
-        if (
-            self.layers_emitted < self.emitter.total_layers
-            and self._time_since_last_layer >= self.layer_interval
-        ):
+        while self.layers_emitted < self.emitter.total_layers and self._next_due < self._clock + dt:
             theta = self.layers_emitted * self.emitter.layer_rotation_step
             pos, vel = self.generate_layer(theta_offset=theta)
+            # Negative lead = still inside the nozzle; the solver moves it out this substep.
+            lead = self._clock - self._next_due
+            pos = pos + (self.velocity * lead).astype(np.float32)
+            if self.emitter.axial_jitter > 0.0:
+                # Breaks up the visible stacking of discrete layers along the jet.
+                axis = (self.velocity / np.linalg.norm(self.velocity)).astype(np.float32)
+                amp = self.emitter.axial_jitter * self.fluid.particle_spacing
+                pos = pos + np.outer(self._rng.uniform(-amp, amp, len(pos)), axis).astype(np.float32)
             particles.add_batch(pos, vel, self.fluid.particle_mass)
             self.layers_emitted += 1
-            self._time_since_last_layer = 0.0
+            self._next_due += self.layer_interval
             emitted = True
-
-        self._time_since_last_layer += dt
+        self._clock += dt
         return emitted
 
     def estimate_total_particles(self) -> int:

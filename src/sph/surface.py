@@ -48,16 +48,24 @@ class SurfaceReconstructor:
         self,
         config: SimulationConfig,
         resolution: float = 0.5,
-        kernel_radius: float = 2.0,
-        iso_level: float = 0.5,
+        kernel_radius: float | None = None,
+        iso_level: float | None = None,
     ) -> None:
-        """``resolution`` and ``kernel_radius`` are multiples of the particle spacing."""
+        """``resolution`` and ``kernel_radius`` are multiples of the particle spacing.
+
+        ``kernel_radius`` and ``iso_level`` default to the scene's
+        ``surface_kernel_radius`` and ``surface_iso_level``.
+        """
         try:
             from skimage.measure import marching_cubes
         except ImportError as exc:  # pragma: no cover
             raise ImportError("Surface meshing needs scikit-image: pip install -e .[render]") from exc
         self._marching_cubes = marching_cubes
 
+        if kernel_radius is None:
+            kernel_radius = config.surface_kernel_radius
+        if iso_level is None:
+            iso_level = config.surface_iso_level
         spacing = config.fluid.particle_spacing
         self.cell = spacing * resolution
         self.iso_level = iso_level
@@ -96,11 +104,43 @@ class SurfaceReconstructor:
                     splat += np.bincount(idx[valid], weights=(wx * wy * wz)[valid], minlength=size)
         return _fft_convolve(splat.reshape(self.shape), self.kernel)
 
-    def mesh(self, positions: np.ndarray) -> SurfaceMesh | None:
+    def sample(self, field: np.ndarray, positions: np.ndarray) -> np.ndarray:
+        """Trilinearly interpolate ``field`` at ``positions``."""
+        u = (np.asarray(positions, dtype=np.float64) - self.origin) / self.cell
+        upper = np.array(self.shape) - 2
+        base = np.clip(np.floor(u).astype(np.int64), 0, upper)
+        t = np.clip(u - base, 0.0, 1.0)
+        out = np.zeros(len(u))
+        for cx in (0, 1):
+            wx = t[:, 0] if cx else 1.0 - t[:, 0]
+            for cy in (0, 1):
+                wy = t[:, 1] if cy else 1.0 - t[:, 1]
+                for cz in (0, 1):
+                    wz = t[:, 2] if cz else 1.0 - t[:, 2]
+                    out += wx * wy * wz * field[base[:, 0] + cx, base[:, 1] + cy, base[:, 2] + cz]
+        return out
+
+    def spray_mask(self, positions: np.ndarray, field: np.ndarray | None = None) -> np.ndarray:
+        """Particles far from the meshed fluid: isolated spray drops.
+
+        Particles just under the iso level sit on the mesh boundary and are
+        already represented by it, so the cut-off is well below ``iso_level``.
+        """
+        if len(positions) == 0:
+            return np.zeros(0, dtype=bool)
+        if field is None:
+            field = self.field(positions)
+        # A lone particle peaks at the kernel's central value; anything denser
+        # than ~1 particle but still unmeshed sits on the mesh boundary.
+        lone_peak = float(self.kernel.max())
+        cutoff = min(self.iso_level, max(0.35 * self.iso_level, 1.02 * lone_peak))
+        return self.sample(field, positions) < cutoff
+
+    def mesh(self, positions: np.ndarray, field: np.ndarray | None = None) -> SurfaceMesh | None:
         """Extract the iso-surface mesh, or ``None`` if there is no fluid."""
         if len(positions) == 0:
             return None
-        phi = self.field(positions)
+        phi = self.field(positions) if field is None else field
         if phi.max() <= self.iso_level:
             return None
         verts, faces, normals, _ = self._marching_cubes(
