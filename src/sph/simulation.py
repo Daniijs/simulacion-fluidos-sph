@@ -10,14 +10,17 @@ from sph.collisions import (
     resolve_cylinder_collision,
     resolve_sphere_collision,
     resolve_tank_collisions,
+    resolve_tumbler_collision,
 )
 from sph.config import SOLVERS, SimulationConfig
 from sph.emitter import CircularLayerEmitter, generate_fluid_block
 from sph.integrator import step_semi_implicit_euler
 from sph.particles import ParticleSystem
 from sph.pbf import NumbaPBFSolver, PBFSolver
+from sph.rigid import RigidBodySystem
 from sph.solver import SPHSolver
 from sph.spatial_hash import SpatialHashGrid
+from sph.walls import SolidBoundary
 
 BACKENDS = ("auto", "numpy", "numba")
 
@@ -86,6 +89,12 @@ class FluidSimulation:
         self.sim_time = 0.0
         stands = (sphere.stand(config.tank.y_min) for sphere in config.spheres)
         self._cylinders = config.cylinders + tuple(c for c in stands if c is not None)
+        self.rigid = RigidBodySystem(config) if config.ice else None
+        # With solid_density the solids push back before contact, so clamping is only a safety net.
+        self._solid_margin = (0.15 if config.pbf.solid_density else 0.5) * config.fluid.particle_spacing
+        self.walls = SolidBoundary(config, self.rigid) if config.pbf.solid_density else None
+        self._cube_margin = self._solid_margin - (self.walls.inset if self.walls is not None else 0.0)
+        self.particles.body_poses = self.rigid.poses() if self.rigid is not None else None
 
         if config.initial_block is not None:
             pos, vel = generate_fluid_block(config.initial_block, config.fluid)
@@ -106,20 +115,28 @@ class FluidSimulation:
             resolve_cylinder_collision(particles, cylinder)
         for box in self.config.boxes:
             resolve_box_collision(particles, box)
+        if self.config.glass is not None:
+            resolve_tumbler_collision(particles, self.config.glass, margin=self._solid_margin)
+        if self.rigid is not None:
+            self.rigid.collide_particles(particles, self.dt, self._cube_margin)
 
     def step_substep(self) -> None:
         """Advance the simulation by one substep ``dt``."""
         if self.emitter is not None:
             self.emitter.step(self.particles, self.dt)
+        if self.rigid is not None:
+            self.rigid.step(self.dt, self.sim_time)
 
         if self.particles.count > 0:
             if self.config.solver == "pbf":
-                self.solver.step(self.particles, self.dt, self.config.gravity, self.collide)
+                self.solver.step(self.particles, self.dt, self.config.gravity, self.collide, self.walls)
             else:
                 self.grid.update(self.particles.positions[: self.particles.count])
                 self.solver.compute_forces(self.particles, self.grid)
                 step_semi_implicit_euler(self.particles, self.dt, self.config.gravity)
                 self.collide(self.particles)
+        if self.rigid is not None:
+            self.rigid.apply_fluid_impulses()
 
         self.sim_time += self.dt
 
@@ -127,6 +144,8 @@ class FluidSimulation:
         """Advance one frame (``substeps * dt``) and invoke all registered exporters."""
         for _ in range(self.substeps):
             self.step_substep()
+        if self.rigid is not None:
+            self.particles.body_poses = self.rigid.poses()
 
         for exporter in self.exporters:
             exporter.export_frame(frame_index, self.particles, self.config, self.sim_time)

@@ -81,12 +81,23 @@ class CircularLayerEmitter:
                 theta = k * step + theta_offset
                 offsets.append((radius * math.cos(theta), 0.0, radius * math.sin(theta)))
 
-        positions = origin + np.asarray(offsets, dtype=np.float32)
+        positions = origin + (np.asarray(offsets) @ self._disc_basis()).astype(np.float32)
         velocities = np.broadcast_to(
             np.asarray(self.emitter.velocity, dtype=np.float32),
             positions.shape,
         ).copy()
         return positions, velocities
+
+    def _disc_basis(self) -> np.ndarray:
+        """Rows map the layer's (x, ., z) offsets onto the plane perpendicular to the jet."""
+        d = np.asarray(self.emitter.velocity, dtype=np.float64)
+        d = d / np.linalg.norm(d)
+        if abs(d[0]) < 1e-9 and abs(d[2]) < 1e-9:  # vertical jet: the layer stays in the x-z plane
+            return np.eye(3)
+        u = np.cross(d, [0.0, 1.0, 0.0])
+        u /= np.linalg.norm(u)
+        w = np.cross(u, d)
+        return np.stack([u, np.zeros(3), w])
 
     def step(self, particles: ParticleSystem, dt: float) -> bool:
         """Emit every layer due during the substep ``[clock, clock + dt)``."""

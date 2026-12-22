@@ -22,6 +22,8 @@ class ParticleSystem:
         self.pressures = np.zeros(self.capacity, dtype=np.float32)
         self.masses = np.zeros(self.capacity, dtype=np.float32)
         self.neighbor_counts = np.zeros(self.capacity, dtype=np.int32)
+        # Poses of rigid bodies coupled to the fluid, (n, 4, 3): centre + rotation rows.
+        self.body_poses: np.ndarray | None = None
 
     def add_batch(
         self,

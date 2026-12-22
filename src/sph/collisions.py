@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from sph.config import BoxObstacle, CylinderObstacle, SphereObstacle, TankBounds
+from sph.config import BoxObstacle, CylinderObstacle, SphereObstacle, TankBounds, TumblerConfig
 from sph.particles import ParticleSystem
 
 
@@ -191,3 +191,49 @@ def resolve_box_collision(particles: ParticleSystem, obstacle: BoxObstacle) -> N
             vel[ai, axis] *= -obstacle.restitution
             for t_axis in tangent_axes:
                 vel[ai, t_axis] *= obstacle.friction
+
+
+def resolve_tumbler_collision(particles: ParticleSystem, glass: TumblerConfig, margin: float = 0.0) -> None:
+    """Keep particles out of a glass's walls and base (inflated by ``margin``).
+
+    The solid is the base disc (radius ``outer_radius``, up to ``base_top``) plus
+    the wall ring (``inner_radius`` to ``outer_radius``, up to ``rim``). A particle
+    inside it goes to the nearest of the surfaces that bound it there: the
+    inner wall, the base top, the outer wall or the rim.
+    """
+    num = particles.count
+    if num == 0:
+        return
+    pos = particles.positions[:num]
+    dx = pos[:, 0] - glass.x
+    dz = pos[:, 2] - glass.z
+    rho = np.sqrt(dx * dx + dz * dz)
+    y = pos[:, 1]
+    r_in, r_out = glass.inner_radius - margin, glass.outer_radius + margin
+    base_top, rim = glass.base_top + margin, glass.rim + margin
+
+    in_base = (rho < r_out) & (y < base_top)
+    in_wall = (rho > r_in) & (rho < r_out) & (y < rim)
+    solid = in_base | in_wall
+    if not np.any(solid):
+        return
+    idx = np.flatnonzero(solid)
+    rho_s, y_s = rho[idx], y[idx]
+    inf = np.inf
+    # Below the base top the inner wall's nearest point is the inner corner.
+    d_inner = np.where(y_s > base_top, rho_s - r_in, np.hypot(rho_s - r_in, base_top - y_s))
+    d_base = np.where(rho_s < r_in, base_top - y_s, inf)
+    d_outer = r_out - rho_s
+    d_rim = np.where(rho_s > r_in, rim - y_s, inf)
+    choice = np.argmin(np.stack([d_inner, d_base, d_outer, d_rim]), axis=0)
+
+    safe = np.maximum(rho_s, 1e-9)
+    ux, uz = dx[idx] / safe, dz[idx] / safe
+    radial = (choice == 0) | (choice == 2)
+    target = np.where(choice == 0, r_in, r_out)
+    pos[idx[radial], 0] = glass.x + ux[radial] * target[radial]
+    pos[idx[radial], 2] = glass.z + uz[radial] * target[radial]
+    corner = idx[(choice == 0) & (y_s < base_top)]
+    pos[corner, 1] = base_top
+    vertical = ~radial
+    pos[idx[vertical], 1] = np.where(choice[vertical] == 1, base_top, rim)

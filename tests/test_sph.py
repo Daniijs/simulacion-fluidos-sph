@@ -17,29 +17,37 @@ from sph.collisions import (
     resolve_cylinder_collision,
     resolve_sphere_collision,
     resolve_tank_collisions,
+    resolve_tumbler_collision,
 )
 from sph.config import (
     SCENE_PRESETS,
     BoxObstacle,
     CylinderObstacle,
+    EmitterConfig,
     FluidConfig,
+    IceCubeConfig,
     InitialBlockConfig,
+    PBFConfig,
     SimulationConfig,
     SphereObstacle,
     TankBounds,
+    TumblerConfig,
     scene_preset,
 )
 from sph.emitter import CircularLayerEmitter, generate_fluid_block
 from sph.exporters.cache import CacheExporter, cached_frames, load_frame, load_meta
 from sph.exporters.povray import PovRayExporter
 from sph.exporters.realflow import RealFlowExporter
+from sph.geometry import rotation_matrix
 from sph.integrator import step_semi_implicit_euler
 from sph.particles import ParticleSystem
 from sph.pbf import NumbaPBFSolver, PBFSolver
+from sph.rigid import RigidBodySystem, RigidCube
 from sph.simulation import FluidSimulation
 from sph.solver import SPHSolver
 from sph.solver_numba import numba_available
 from sph.spatial_hash import SpatialHashGrid, brute_force_pairs
+from sph.walls import CubeKernelMap, solid_fraction, solid_gradient
 
 try:
     import skimage  # noqa: F401
@@ -65,6 +73,7 @@ def settled_particles(config: SimulationConfig, frames: int = 15) -> ParticleSys
     for f in range(frames):
         sim.step_frame(f)
     return sim.particles
+
 
 
 class TestParticleSystem(unittest.TestCase):
@@ -223,7 +232,7 @@ class TestPBF(unittest.TestCase):
         solver = PBFSolver(cfg.fluid, cfg.pbf)
         pos = ps.positions[: ps.count].astype(np.float64)
         pos += np.random.default_rng(1).normal(scale=0.004, size=pos.shape)  # compress locally
-        _, delta = solver.density_and_delta(pos, ps.masses[: ps.count].astype(np.float64))
+        _, delta, _ = solver.density_and_delta(pos, ps.masses[: ps.count].astype(np.float64))
         self.assertGreater(np.abs(delta).max(), 0.0)
         self.assertLess(np.abs(delta.sum(axis=0)).max(), 1e-9 + 1e-8 * np.abs(delta).sum())
 
@@ -234,8 +243,8 @@ class TestPBF(unittest.TestCase):
         pos = ps.positions[: ps.count].astype(np.float64)
         pos += np.random.default_rng(2).normal(scale=0.004, size=pos.shape)
         masses = ps.masses[: ps.count].astype(np.float64)
-        d_ref, x_ref = PBFSolver(cfg.fluid, cfg.pbf).density_and_delta(pos, masses)
-        d_jit, x_jit = NumbaPBFSolver(cfg.fluid, cfg.pbf).density_and_delta(pos, masses)
+        d_ref, x_ref, _ = PBFSolver(cfg.fluid, cfg.pbf).density_and_delta(pos, masses)
+        d_jit, x_jit, _ = NumbaPBFSolver(cfg.fluid, cfg.pbf).density_and_delta(pos, masses)
         np.testing.assert_allclose(d_jit, d_ref, rtol=1e-6)
         np.testing.assert_allclose(x_jit, x_ref, atol=1e-6 * np.abs(x_ref).max())
 
@@ -393,6 +402,167 @@ class TestEmitters(unittest.TestCase):
         pos, vel = generate_fluid_block(cfg.initial_block, cfg.fluid)
         self.assertGreater(pos.shape[0], 10000)
         self.assertEqual(pos.shape, vel.shape)
+
+
+class TestGlassAndIce(unittest.TestCase):
+    """Small-scale scene ingredients: glass, tilted pour, surface tension, rigid ice."""
+
+    def test_tilted_emitter_layer_is_perpendicular_to_the_jet(self) -> None:
+        fluid = FluidConfig(particle_spacing=0.002, smoothing_radius=0.0045)
+        emitter = CircularLayerEmitter(EmitterConfig(velocity=(0.6, -0.8, 0.1), column_radius=0.006), fluid)
+        pos, vel = emitter.generate_layer(theta_offset=0.3)
+        offsets = pos - pos[0]
+        np.testing.assert_allclose(offsets @ vel[0], 0.0, atol=1e-6)
+        self.assertAlmostEqual(np.linalg.norm(offsets, axis=1).max(), 0.006, places=5)
+
+    def test_tumbler_keeps_inside_in_and_outside_out(self) -> None:
+        glass = TumblerConfig(inner_radius=0.04, wall=0.004, base_top=0.012, rim=0.09)
+        cases = {
+            "through the base": ((0.0, 0.0115, 0.0), (0.0, 0.012, 0.0)),
+            "through the wall": ((0.041, 0.05, 0.0), (0.040, 0.05, 0.0)),
+            # Regression: this used to be sent to the outside of the glass.
+            "inner corner": ((0.0405, 0.0115, 0.0), (0.040, 0.012, 0.0)),
+            "outside": ((0.0435, 0.05, 0.0), (0.044, 0.05, 0.0)),
+            "on the rim": ((0.042, 0.0895, 0.0), (0.042, 0.090, 0.0)),
+            "free liquid": ((0.01, 0.05, 0.01), (0.01, 0.05, 0.01)),
+        }
+        ps = ParticleSystem(initial_capacity=len(cases))
+        start = np.array([c[0] for c in cases.values()], dtype=np.float32)
+        ps.add_batch(start, np.zeros_like(start), 1e-5)
+        resolve_tumbler_collision(ps, glass)
+        for k, (name, (_, expected)) in enumerate(cases.items()):
+            np.testing.assert_allclose(ps.positions[k], expected, atol=1e-6, err_msg=name)
+
+    def test_surface_tension_conserves_momentum_and_backends_agree(self) -> None:
+        rng = np.random.default_rng(5)
+        fluid = FluidConfig(particle_spacing=0.002, smoothing_radius=0.0045)
+        pbf = PBFConfig(surface_tension=0.3)
+        axis = 0.002 * np.arange(9)
+        pos = np.stack(np.meshgrid(axis, axis, axis, indexing="ij"), axis=-1).reshape(-1, 3)
+        pos += rng.uniform(-3e-4, 3e-4, pos.shape)
+        masses = np.full(len(pos), fluid.particle_mass)
+        density = rng.uniform(900.0, 1050.0, len(pos))
+        accel = PBFSolver(fluid, pbf).surface_tension(pos, masses, density)
+        self.assertGreater(np.abs(accel).max(), 0.1)
+        np.testing.assert_allclose(accel.sum(axis=0), 0.0, atol=1e-6 * np.abs(accel).sum())
+        # The corner of the block is pulled inwards.
+        self.assertTrue(np.all(accel[0] > 0.0))
+        if numba_available():
+            compiled = NumbaPBFSolver(fluid, pbf).surface_tension(pos, masses, density)
+            np.testing.assert_allclose(compiled, accel, rtol=1e-6)
+
+    def test_surface_tension_rounds_a_free_drop(self) -> None:
+        s = 0.002
+        cfg = SimulationConfig(
+            fluid=FluidConfig(particle_spacing=s, particle_radius=0.6 * s, smoothing_radius=2.25 * s),
+            tank=TankBounds(-0.05, 0.05, -0.05, 0.05, -0.05, 0.05, wall_thickness=0.0),
+            initial_block=InitialBlockConfig((-0.010, -0.006, -0.006), (0.010, 0.006, 0.006), jitter_ratio=0.0),
+            gravity=(0.0, 0.0, 0.0),
+            pbf=PBFConfig(surface_tension=0.5, scorr_k=0.0),
+            frame_time=0.01,
+        )
+        sim = FluidSimulation(cfg)
+
+        def elongation() -> float:
+            spread = sim.particles.positions[: sim.particles.count].std(axis=0)
+            return float(spread[0] / spread[1])
+
+        before = elongation()
+        for frame in range(20):
+            sim.step_frame(frame)
+        self.assertGreater(before, 1.5)
+        self.assertAlmostEqual(elongation(), 1.0, delta=0.15)
+
+    def test_rounded_cube_distance(self) -> None:
+        cube = RigidCube(IceCubeConfig(center=(0.1, 0.2, 0.3), size=0.03, rotation=(20, 35, 10), rounding=0.2))
+        r = rotation_matrix((20, 35, 10))
+        np.testing.assert_allclose(r @ r.T, np.eye(3), atol=1e-12)
+        local = np.array([[0.02, 0, 0], [0, -0.015, 0], [0, 0, 0.010], [0.015, 0.015, 0.015]])
+        dist, normal = cube.sdf(cube.center + local @ r.T)
+        corner = np.sqrt(3) * (0.015 - 0.009) - 0.006
+        np.testing.assert_allclose(dist, [0.005, 0.0, -0.005, corner], atol=1e-12)
+        np.testing.assert_allclose(normal[:3] @ r, [[1, 0, 0], [0, -1, 0], [0, 0, 1]], atol=1e-12)
+
+    def test_ice_comes_to_rest_on_the_glass_base(self) -> None:
+        glass = TumblerConfig(inner_radius=0.04, base_top=0.012)
+        cfg = SimulationConfig(
+            tank=TankBounds(-0.1, 0.1, 0.0, 0.3, -0.1, 0.1),
+            glass=glass,
+            ice=(IceCubeConfig(center=(0.0, 0.05, 0.0), size=0.026, rotation=(8, 0, 5)),),
+        )
+        rigid = RigidBodySystem(cfg)
+        for k in range(1500):
+            rigid.step(0.001, k * 0.001)
+        cube = rigid.bodies[0]
+        self.assertAlmostEqual(cube.center[1], glass.base_top + 0.013, delta=5e-4)
+        self.assertLess(np.linalg.norm(cube.velocity), 0.02)
+
+    def test_fluid_impulse_on_ice_balances_the_particles(self) -> None:
+        cfg = SimulationConfig(ice=(IceCubeConfig(center=(0.0, 0.5, 0.0), size=0.1, density=500.0),))
+        rigid = RigidBodySystem(cfg)
+        ps = ParticleSystem(initial_capacity=1)
+        ps.add_batch(np.array([[0.01, 0.46, 0.0]], np.float32), np.zeros((1, 3), np.float32), 0.02)
+        before = ps.positions[0].copy()
+        rigid.collide_particles(ps, dt=0.001)
+        gained = 0.02 * (ps.positions[0] - before) / 0.001
+        rigid.apply_fluid_impulses()
+        cube = rigid.bodies[0]
+        self.assertLess(ps.positions[0, 1], 0.45 + 1e-6)
+        np.testing.assert_allclose(cube.mass * cube.velocity, -gained, rtol=1e-3, atol=1e-6)
+
+    def test_solid_kernel_integrals(self) -> None:
+        h = 0.0045
+        d = np.linspace(0.0, h, 2001)
+        # Pressure p must push on a flat wall with p per unit area.
+        self.assertAlmostEqual(2.0 * solid_gradient(0.5 * (d[1:] + d[:-1]), h).sum() * d[1], 1.0, places=5)
+        self.assertAlmostEqual(float(solid_fraction(0.0, h)), 0.5, places=12)
+        # Away from its edges a big cube is a flat wall.
+        cube = CubeKernelMap(half_inner=0.012, radius=0.003, h=h, cells_per_h=16)
+        gap = np.array([0.25, 0.5]) * h
+        points = np.stack([0.015 + gap, 0 * gap, 0 * gap], axis=1)
+        fraction, gradient = cube(points)
+        np.testing.assert_allclose(fraction, solid_fraction(gap, h), rtol=0.05)
+        np.testing.assert_allclose(-gradient[:, 0], solid_gradient(gap, h), rtol=0.05)
+        np.testing.assert_allclose(gradient[:, 1:], 0.0, atol=1e-6 / h)
+
+    @unittest.skipUnless(numba_available(), "numba not installed")
+    def test_solid_density_matches_between_backends(self) -> None:
+        cfg = scene_preset("classic")
+        rng = np.random.default_rng(9)
+        h = cfg.fluid.smoothing_radius
+        pos = rng.uniform(0.0, 4.0 * h, (200, 3))
+        masses = np.full(200, cfg.fluid.particle_mass)
+        solid = (rng.uniform(0.0, 0.5, 200), rng.normal(0.0, 0.5 / h, (200, 3)))
+        reference = PBFSolver(cfg.fluid, cfg.pbf).density_and_delta(pos, masses, solid)
+        compiled = NumbaPBFSolver(cfg.fluid, cfg.pbf).density_and_delta(pos, masses, solid)
+        for ref, jit in zip(reference, compiled, strict=True):
+            np.testing.assert_allclose(jit, ref, rtol=1e-5, atol=1e-9)
+
+    @unittest.skipUnless(numba_available(), "too slow without numba")
+    def test_ice_floats_at_archimedes_depth(self) -> None:
+        s, size, width, height, density = 0.004, 0.032, 0.056, 0.048, 700.0
+        cfg = SimulationConfig(
+            fluid=FluidConfig(particle_spacing=s, particle_radius=0.6 * s, smoothing_radius=2.25 * s),
+            tank=TankBounds(0.0, width, 0.0, 0.15, 0.0, width, wall_thickness=0.0),
+            # Released 10 mm too deep.
+            ice=(IceCubeConfig(center=(width / 2, height - 0.0164, width / 2), size=size, density=density),),
+            pbf=PBFConfig(substeps=6, scorr_k=0.0, solid_density=True),
+            frame_time=1 / 120,
+        )
+        sim = FluidSimulation(cfg)
+        cube = sim.rigid.bodies[0]
+        axis = np.arange(s / 2, width, s)
+        grid = np.meshgrid(axis, np.arange(s / 2, height, s), axis, indexing="ij")
+        pos = np.stack(grid, axis=-1).reshape(-1, 3)
+        pos = pos[cube.sdf(pos)[0] > s / 2].astype(np.float32)
+        sim.particles.add_batch(pos, np.zeros_like(pos), cfg.fluid.particle_mass)
+        submerged = []
+        for frame in range(80):
+            sim.step_frame(frame)
+            bottom = cube.center[1] - size / 2
+            level = bottom + (len(pos) * s**3 - width**2 * bottom) / (width**2 - size**2)
+            submerged.append((level - bottom) / size)
+        self.assertAlmostEqual(np.mean(submerged[40:]), density / 1000.0, delta=0.08)
 
 
 if __name__ == "__main__":

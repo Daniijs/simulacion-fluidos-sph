@@ -141,18 +141,19 @@ if _NUMBA_IMPORT_ERROR is None:
     @njit(parallel=True, fastmath=True, cache=True)
     def _pbf_lambda(
         pos, mass, cell_xyz, cell_start, cell_end, dims,
-        h, h2, poly6_const, spiky_grad_const, rest_density, epsilon, density, lam,
+        h, h2, poly6_const, spiky_grad_const, rest_density, epsilon, wall_fraction, wall_gradient, wall_sq,
+        density, lam,
     ):  # pragma: no cover
         n = pos.shape[0]
         sx = dims[1] * dims[2]
         sy = dims[2]
         for a in prange(n):
             cx, cy, cz = cell_xyz[a, 0], cell_xyz[a, 1], cell_xyz[a, 2]
-            rho = mass[a] * poly6_const * h2 * h2 * h2
-            gx = 0.0
-            gy = 0.0
-            gz = 0.0
-            sum_sq = 0.0
+            rho = mass[a] * poly6_const * h2 * h2 * h2 + rest_density * wall_fraction[a]
+            gx = wall_gradient[a, 0]
+            gy = wall_gradient[a, 1]
+            gz = wall_gradient[a, 2]
+            sum_sq = wall_sq * wall_fraction[a]
             for dx in range(-1, 2):
                 for dy in range(-1, 2):
                     for dz in range(-1, 2):
@@ -219,6 +220,82 @@ if _NUMBA_IMPORT_ERROR is None:
             delta[a, 0] = ddx
             delta[a, 1] = ddy
             delta[a, 2] = ddz
+
+    @njit(parallel=True, fastmath=True, cache=True)
+    def _surface_normals(
+        pos, mass, density, cell_xyz, cell_start, cell_end, dims, h, h2, spiky_grad_const, out,
+    ):  # pragma: no cover
+        n = pos.shape[0]
+        sx = dims[1] * dims[2]
+        sy = dims[2]
+        for a in prange(n):
+            cx, cy, cz = cell_xyz[a, 0], cell_xyz[a, 1], cell_xyz[a, 2]
+            nx = 0.0
+            ny = 0.0
+            nz = 0.0
+            for dx in range(-1, 2):
+                for dy in range(-1, 2):
+                    for dz in range(-1, 2):
+                        c = (cx + dx) * sx + (cy + dy) * sy + (cz + dz)
+                        for b in range(cell_start[c], cell_end[c]):
+                            if b == a:
+                                continue
+                            rx = pos[a, 0] - pos[b, 0]
+                            ry = pos[a, 1] - pos[b, 1]
+                            rz = pos[a, 2] - pos[b, 2]
+                            r2 = rx * rx + ry * ry + rz * rz
+                            if r2 >= h2 or r2 == 0.0:
+                                continue
+                            r = np.sqrt(r2)
+                            g = spiky_grad_const * (h - r) * (h - r) / r * mass[b] / density[b]
+                            nx += g * rx
+                            ny += g * ry
+                            nz += g * rz
+            out[a, 0] = h * nx
+            out[a, 1] = h * ny
+            out[a, 2] = h * nz
+
+    @njit(parallel=True, fastmath=True, cache=True)
+    def _surface_tension(
+        pos, mass, density, normals, cell_xyz, cell_start, cell_end, dims, h, h2, rest_density, gamma, out,
+    ):  # pragma: no cover
+        n = pos.shape[0]
+        sx = dims[1] * dims[2]
+        sy = dims[2]
+        c_const = 32.0 / (np.pi * h**9)
+        h6 = h**6
+        for a in prange(n):
+            cx, cy, cz = cell_xyz[a, 0], cell_xyz[a, 1], cell_xyz[a, 2]
+            fx = 0.0
+            fy = 0.0
+            fz = 0.0
+            for dx in range(-1, 2):
+                for dy in range(-1, 2):
+                    for dz in range(-1, 2):
+                        c = (cx + dx) * sx + (cy + dy) * sy + (cz + dz)
+                        for b in range(cell_start[c], cell_end[c]):
+                            if b == a:
+                                continue
+                            rx = pos[a, 0] - pos[b, 0]
+                            ry = pos[a, 1] - pos[b, 1]
+                            rz = pos[a, 2] - pos[b, 2]
+                            r2 = rx * rx + ry * ry + rz * rz
+                            if r2 >= h2 or r2 == 0.0:
+                                continue
+                            r = np.sqrt(r2)
+                            outer = (h - r) ** 3 * r**3
+                            if 2.0 * r > h:
+                                spline = c_const * outer
+                            else:
+                                spline = c_const * (2.0 * outer - h6 / 64.0)
+                            k = 2.0 * rest_density / (density[a] + density[b])
+                            coh = mass[b] * spline / r
+                            fx -= gamma * k * (coh * rx + normals[a, 0] - normals[b, 0])
+                            fy -= gamma * k * (coh * ry + normals[a, 1] - normals[b, 1])
+                            fz -= gamma * k * (coh * rz + normals[a, 2] - normals[b, 2])
+            out[a, 0] = fx
+            out[a, 1] = fy
+            out[a, 2] = fz
 
     @njit(parallel=True, fastmath=True, cache=True)
     def _xsph(

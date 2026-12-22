@@ -38,11 +38,13 @@ class CacheExporter:
             self._meta_written = True
         path = self.output_dir / f"frame_{frame_index:04d}.npz"
         num = particles.count
+        extra = {} if particles.body_poses is None else {"bodies": particles.body_poses}
         np.savez_compressed(
             path,
             positions=particles.positions[:num],
             velocities=particles.velocities[:num],
             time=np.float64(elapsed_sim_time),
+            **extra,
         )
         return path
 
@@ -54,6 +56,12 @@ def load_meta(cache_dir: str | Path) -> dict:
 def load_frame(cache_dir: str | Path, frame_index: int) -> tuple[np.ndarray, np.ndarray, float]:
     with np.load(Path(cache_dir) / f"frame_{frame_index:04d}.npz") as data:
         return data["positions"], data["velocities"], float(data["time"])
+
+
+def load_bodies(cache_dir: str | Path, frame_index: int) -> np.ndarray | None:
+    """Rigid-body poses of a frame, ``(n, 4, 3)`` (centre + rotation rows), or None."""
+    with np.load(Path(cache_dir) / f"frame_{frame_index:04d}.npz") as data:
+        return data["bodies"] if "bodies" in data.files else None
 
 
 def cached_frames(cache_dir: str | Path) -> list[int]:

@@ -62,6 +62,12 @@ class PBFConfig:
     scorr_n: int = 4
     scorr_dq: float = 0.2
     xsph: float = 0.02
+    # Surface tension (Akinci et al. 2013): cohesion + curvature minimisation.
+    # 0 disables it; ~1 is a good start at millimetre resolution.
+    surface_tension: float = 0.0
+    # Let the tank, glass and ice contribute to the fluid's density (sph.walls).
+    # Needed for correct buoyancy; off by default to keep the older scenes as they were.
+    solid_density: bool = False
 
 
 @dataclass(frozen=True)
@@ -155,6 +161,47 @@ class BoxObstacle:
 
 
 @dataclass(frozen=True)
+class TumblerConfig:
+    """A drinking glass standing on the floor: thick base, straight walls, open top.
+
+    The liquid is kept inside (radius < ``inner_radius`` above ``base_top``) and
+    whatever spills runs down the outside (radius > ``outer_radius``).
+    """
+
+    x: float = 0.0
+    z: float = 0.0
+    inner_radius: float = 0.04
+    wall: float = 0.004
+    base_top: float = 0.015
+    rim: float = 0.095
+    restitution: float = 0.0
+    friction: float = 0.99
+
+    @property
+    def outer_radius(self) -> float:
+        return self.inner_radius + self.wall
+
+
+@dataclass(frozen=True)
+class IceCubeConfig:
+    """A rigid ice cube (rounded box), two-way coupled with the liquid.
+
+    ``rotation`` is in degrees about x, y and z (applied in that order). Before
+    ``release_time`` the cube is held at its start pose, so a cube can wait out
+    of frame and then be dropped with ``velocity``.
+    """
+
+    center: tuple[float, float, float]
+    size: float = 0.03
+    rotation: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    rounding: float = 0.18  # edge radius as a fraction of the size
+    density: float = 917.0
+    release_time: float = 0.0
+    velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    angular_velocity: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+
+@dataclass(frozen=True)
 class EmitterConfig:
     """Configuration for the circular layer fluid emitter."""
 
@@ -199,6 +246,8 @@ class SimulationConfig:
     spheres: tuple[SphereObstacle, ...] = ()
     cylinders: tuple[CylinderObstacle, ...] = ()
     boxes: tuple[BoxObstacle, ...] = ()
+    glass: TumblerConfig | None = None
+    ice: tuple[IceCubeConfig, ...] = ()
     emitter: EmitterConfig | None = None
     initial_block: InitialBlockConfig | None = None
     camera: CameraConfig | None = None
@@ -211,6 +260,7 @@ class SimulationConfig:
     substeps: int | None = None
     total_frames: int = 600
     initial_capacity: int = 10000
+    show_tank: bool = True  # draw the tank's frame and glass walls when rendering
 
     def time_step(self) -> tuple[float, int]:
         """Return ``(dt, substeps)`` for one frame with the configured solver.
