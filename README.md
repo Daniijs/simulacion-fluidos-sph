@@ -13,7 +13,8 @@ surface reconstruction and an offline **POV-Ray** rendering pipeline.
 
 ▶ Full videos (MP4): [**water jet**](media/jet.mp4) (52,000 particles, 6.5 s of physics, half speed) ·
 [**compact jet**](media/jet_compact.mp4) (20,000 particles, the first, off-centre version of the jet scene) ·
-[**dam break**](media/dam_break.mp4) (15,400 particles, 3 s) · ray-traced frame by frame
+[**dam break**](media/dam_break.mp4) (15,400 particles, 3 s) ·
+[**whisky**](media/whisky.mp4) (15,500 particles, 3 s, one-third speed) · ray-traced frame by frame
 
 It started as a university assignment on fluid dynamics (a per-particle Python
 loop that needed ~23 minutes for a 3-second clip with 3,500 particles). This
@@ -30,9 +31,10 @@ stable, and produces a reproducible, tested pipeline from physics to final video
   - Pair forces are applied with opposite signs (Newton's third law), so internal forces **conserve momentum to machine precision** (tested).
   - An optional **Numba** backend runs the same equations as compiled, `prange`-parallel gather loops: **~80× faster** than the original loop solver.
 - **Continuous jet emitter**: layers leave the nozzle at their exact emission time (not at the next substep), so the stream keeps a uniform spacing instead of pulsing. The sphere's stand is a real obstacle the water flows around, not just part of the picture.
+- **Small-scale scenes too**: surface tension (Akinci et al. 2013), a glass container and **rigid ice cubes two-way coupled** with the liquid. They tumble, collide and float at the depth Archimedes predicts, which is measured, not assumed (see below).
 - **Surface reconstruction**: particles → trilinear splat → FFT kernel smoothing → marching cubes, ~0.1 s/frame. Isolated spray particles are rendered as droplets. Meshes can be exported as OBJ for Blender.
 - **Decoupled pipeline**: simulate once into a compact particle cache, then render (resumable) as many times as needed with different looks.
-- **Tested & linted in CI**: 24 tests, including NumPy-vs-Numba equivalence, momentum conservation, PBF incompressibility, neighbor search vs brute force and binary export formats.
+- **Tested & linted in CI**: 37 tests, including NumPy-vs-Numba equivalence, momentum conservation, PBF incompressibility, buoyancy, neighbor search vs brute force and binary export formats.
 
 ## Pipeline
 
@@ -72,6 +74,14 @@ of a smaller tank.
 two pillars and overtops a weir.
 
 ![Snapshots of the dam-break scene](media/dam_break_snapshots.png)
+
+**Whisky on the rocks** (`--scene whisky`). What the engine could be used for: a
+product shot at true scale. A 1.4 s pour lifts two ice cubes off the bottom of an
+8 cm tumbler, then a third one is dropped in. Particles are 2 mm apart, frames are
+1/90 s apart for slow motion, and amber comes from light absorption along the path
+through the liquid, not from a painted surface.
+
+![Snapshots of the whisky scene](media/whisky_snapshots.png)
 
 ## The physics in one screen
 
@@ -124,6 +134,11 @@ A few problems that were more interesting than they first looked:
   1. PBF's artificial pressure term $s_{\text{corr}}$ is purely repulsive. Inside a pool it prevents clustering, but a free jet has no surface tension to balance it, so it pushes the stream apart. The jet scene turns it off.
   2. Emitted exactly at rest density, the jet sat right at the threshold of PBF's one-sided density constraint, which flickered on and off and kicked particles sideways (with 1 solver iteration the effect vanished, which gave it away). Emitting 10% below rest density removes it; this is now the default and is covered by a test.
 
+- **The ice sank.** With clamp-style boundaries a submerged cube settled on the bottom of the glass whatever its density. Three separate causes:
+  1. A particle next to a solid misses half of its neighbours, so it looks under-dense and the liquid crowds in: the cube displaced too little of it. Each solid now contributes the kernel integral over its volume to the density constraint, and the equal and opposite impulse pushes the cube.
+  2. Then it floated too high. Holding a cube still and measuring the force gave 1.21-1.26× Archimedes' value, whatever the number of iterations or substeps: the kernel's finite reach makes a small body look bigger. The liquid now sees each cube 0.3 spacings smaller per side, a value fitted on one cube size and checked on another (0.98×) and at another resolution (0.94×). Ice (917 kg/m³) in water ends up 94% submerged; the theory says 92%.
+  3. A cube lying flat on the glass never lifted off, because no particle fits under it. Real liquid does, as a thin film, so the film's hydrostatic pressure is added where the gap is under one spacing.
+- **Surface tension in real units.** Akinci's coefficient has no direct physical meaning, so I calibrated it: a drop released out of round in zero gravity oscillates with a period that Rayleigh worked out in 1879. A coefficient of 0.29 at 2 mm spacing gives 0.457 s against 0.473 s for water.
 - **Rendering cost.** The original metaball shader (thousands of blob components, `sturm`, dispersion, 120k photons) was still running after 10 minutes on a single 640×360 frame, and the exporter wrote invalid POV-Ray syntax (`sturm` before the blob components). Reconstructing a triangle mesh and making caustics optional brought a 720p frame down to ~30 s.
 
 ## Quick start
@@ -137,8 +152,9 @@ pip install -e ".[all]"          # numpy + numba, scikit-image, matplotlib, pyte
 ```bash
 # 1. Simulate the dam break into output/cache (about 1.5 min with Numba)
 sph-sim --scene dam-break --frames 300
-#    ...or the water jet (about 12 min)
+#    ...or the water jet (about 12 min), or the whisky (15-20 min)
 sph-sim --scene jet
+sph-sim --scene whisky
 
 # 2. Ray-trace frames (resumable; --frames 0:50 for a quick look, --preset dark for a studio look)
 sph-render --width 1280 --height 720
@@ -150,7 +166,7 @@ sph-video --input-dir output/frames --output dam_break.mp4 --gif demo.gif
 sph-plot --times 0.1,0.3,0.6,1,1.5,3 --out dam_break_snapshots.png
 ```
 
-Other options: `--solver wcsph`, `--backend numpy`, `--scene jet|jet-compact|cascade|classic`,
+Other options: `--solver wcsph`, `--backend numpy`, `--scene jet|jet-compact|whisky|cascade|classic`,
 `--export cache pov realflow`, `sph-render --caustics` (photon mapping) and
 `sph-render --obj-dir output/meshes` (fluid surface as OBJ, one file per frame).
 
@@ -164,14 +180,17 @@ src/sph/
 ├── solver.py           # WCSPH, NumPy reference (+ shared kernels)
 ├── pbf.py              # Position Based Fluids, NumPy reference + Numba driver
 ├── solver_numba.py     # Compiled, parallel kernels (cell list traversal)
-├── collisions.py       # Tank, sphere, cylinder and box collision projection
+├── collisions.py       # Tank, sphere, cylinder, box and tumbler collision projection
+├── walls.py            # Solids as part of the density constraint (kernel integrals)
+├── rigid.py            # Ice cubes: rigid-body motion, contacts, coupling with the fluid
+├── geometry.py         # Rotations and the rounded-box distance function
 ├── emitter.py          # Dam-break block and continuous jet emitter
 ├── simulation.py       # Frame loop, solver/backend selection, exporters
 ├── surface.py          # Splat + FFT smoothing + marching cubes
 ├── render.py           # sph-render: cache -> POV-Ray -> PNG
 ├── plots.py            # sph-plot: side/top snapshot sheets of a cache
 ├── cli.py              # sph-sim
-└── exporters/          # Particle cache, POV-Ray scenes, RealFlow .bin, FFmpeg video
+└── exporters/          # Particle cache, POV-Ray scenes and studio set, RealFlow .bin, FFmpeg video
 benchmarks/             # Backend benchmark incl. the original loop solver
 tests/                  # unittest/pytest suite (run in CI on Python 3.10 and 3.12)
 ```
@@ -185,7 +204,8 @@ ruff check src tests benchmarks
 
 ## Limitations and next steps
 
-- Walls are handled by position projection, so particles still compact slightly next to solids. Boundary particles (Akinci et al. 2012) would fix that.
+- The water scenes handle walls by position projection only, so particles still compact slightly next to solids. The whisky scene's solid density could be extended to spheres and cylinders.
+- PBF leaves a small residual agitation (a few cm/s) in a pool at rest; the whisky scene damps it with stronger XSPH.
 - Quantitative validation of the dam-break front against the Martin & Moyce (1952) experiments.
 - A GPU backend (CUDA via Numba or Taichi) for 10⁶ particles.
 
@@ -194,6 +214,7 @@ ruff check src tests benchmarks
 - M. Müller, D. Charypar, M. Gross. *Particle-Based Fluid Simulation for Interactive Applications.* SCA 2003.
 - M. Becker, M. Teschner. *Weakly compressible SPH for free surface flows.* SCA 2007.
 - M. Macklin, M. Müller. *Position Based Fluids.* ACM TOG (SIGGRAPH) 2013.
+- N. Akinci, G. Akinci, M. Teschner. *Versatile Surface Tension and Adhesion for SPH Fluids.* ACM TOG (SIGGRAPH Asia) 2013.
 - J. J. Monaghan. *Smoothed Particle Hydrodynamics.* Annu. Rev. Astron. Astrophys. 1992.
 - D. Koschier, J. Bender. *Density Maps for Improved SPH Boundary Handling.* SCA 2017.
 
