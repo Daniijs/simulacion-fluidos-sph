@@ -351,6 +351,28 @@ class TestEmitters(unittest.TestCase):
         self.assertLess(np.hypot(vel[falling, 0], vel[falling, 2]).mean(), 0.05)
         self.assertLess(radius.max(), cfg.emitter.column_radius + cfg.fluid.particle_spacing)
 
+    def test_sphere_stand_is_a_real_obstacle(self) -> None:
+        cfg = scene_preset("jet")
+        sphere = cfg.spheres[0]
+        stand = sphere.stand(cfg.tank.y_min)
+        self.assertIsNotNone(stand)
+        self.assertAlmostEqual(stand.radius, sphere.stand_ratio * sphere.radius)
+        self.assertIsNone(replace(sphere, stand_ratio=0.0).stand(cfg.tank.y_min))
+
+        # A particle inside the post is pushed out to its surface, so the
+        # water flows around the stand instead of through it.
+        sim = FluidSimulation(cfg)
+        cx, _, cz = sphere.center
+        sim.particles.add_batch(
+            np.array([[cx + 0.3 * stand.radius, 0.1, cz]], dtype=np.float32),
+            np.array([[-0.5, 0.0, 0.0]], dtype=np.float32),
+            cfg.fluid.particle_mass,
+        )
+        sim.collide(sim.particles)
+        x, _, z = sim.particles.positions[0]
+        self.assertGreaterEqual(np.hypot(x - cx, z - cz), stand.radius)
+        self.assertGreaterEqual(sim.particles.velocities[0, 0], 0.0)
+
     def test_dam_break_block_generation(self) -> None:
         cfg = scene_preset("dam-break")
         pos, vel = generate_fluid_block(cfg.initial_block, cfg.fluid)

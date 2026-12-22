@@ -229,6 +229,9 @@ class PovRayExporter:
             "  finish { specular 0.45 roughness 0.003 reflection { 0.03, 0.16 fresnel on } conserve_energy }\n"
             "  interior { ior 1.50 }\n"
             "  photons { target reflection on refraction on }\n"
+            # Thin clear glass casts almost no shadow; with the jittered area
+            # light its faint penumbra only shows up as grain on the floor.
+            "  no_shadow\n"
             "}\n\n",
         ]
         return "".join(frame_lines) + "".join(glass_lines)
@@ -239,22 +242,32 @@ class PovRayExporter:
         blocks = ["// Spherical metallic obstacles\n"]
         for obs in spheres:
             cx, cy, cz = obs.center
-            pedestal_r = obs.radius * 0.14
             blocks.append(
-                "union {\n"
-                f"  sphere {{ <{cx:.4f}, {cy:.4f}, {cz:.4f}>, {obs.radius:.4f}\n"
-                "    pigment { color rgb <0.82, 0.38, 0.22> }\n"
-                "    finish {\n"
-                "      ambient 0.06 diffuse 0.52 specular 0.90 roughness 0.022\n"
-                "      metallic\n"
-                "      reflection { 0.14, 0.48 fresnel on }\n"
-                "    }\n"
-                "  }\n"
-                f"  cylinder {{ <{cx:.4f}, {floor_y:.4f}, {cz:.4f}>, <{cx:.4f}, {cy:.4f}, {cz:.4f}>, {pedestal_r:.4f}\n"
-                "    pigment { color rgb <0.16, 0.18, 0.21> }\n"
-                "    finish { ambient 0.05 diffuse 0.45 specular 0.65 roughness 0.04 metallic }\n"
+                f"sphere {{ <{cx:.4f}, {cy:.4f}, {cz:.4f}>, {obs.radius:.4f}\n"
+                "  pigment { color rgb <0.78, 0.17, 0.12> }\n"
+                "  finish {\n"
+                "    ambient 0.05 diffuse 0.55 specular 0.85 roughness 0.02\n"
+                "    reflection { 0.06, 0.30 fresnel on }\n"
                 "  }\n"
                 "  photons { target reflection on refraction on }\n"
+                "}\n"
+            )
+            stand = obs.stand(floor_y)
+            if stand is None:
+                continue
+            # The post has the radius it has in the simulation, plus a thin
+            # foot plate so it reads as standing on the floor.
+            foot_r, foot_h = 2.4 * stand.radius, 0.012
+            base = f"<{cx:.4f}, {floor_y:.4f}, {cz:.4f}>"
+            foot_top = f"<{cx:.4f}, {floor_y + foot_h:.4f}, {cz:.4f}>"
+            blocks.append(
+                "union {\n"
+                f"  cylinder {{ {base}, <{cx:.4f}, {cy:.4f}, {cz:.4f}>, {stand.radius:.4f} }}\n"
+                f"  cylinder {{ {base}, {foot_top}, {foot_r:.4f} }}\n"
+                f"  torus {{ {foot_r - 0.004:.4f}, 0.004 translate {foot_top} }}\n"
+                "  pigment { color rgb <0.50, 0.52, 0.55> }\n"
+                "  finish { ambient 0.05 diffuse 0.55 specular 0.6 roughness 0.04 metallic\n"
+                "           reflection { 0.08, 0.25 } }\n"
                 "}\n\n"
             )
         return "".join(blocks)
@@ -343,6 +356,9 @@ class PovRayExporter:
             "  pigment { color rgb <0.42, 0.44, 0.47> }\n"
             "  finish { ambient 0.04 diffuse 0.55 specular 0.80 roughness 0.015 metallic\n"
             "           reflection { 0.10, 0.30 fresnel on } }\n"
+            # The pipe runs metres up out of frame; its long, wide penumbra
+            # from the area light only reads as grain on the floor.
+            "  no_shadow\n"
             "}\n\n"
         )
 

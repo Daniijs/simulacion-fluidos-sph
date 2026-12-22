@@ -11,7 +11,7 @@ surface reconstruction and an offline **POV-Ray** rendering pipeline.
 
 ![Water jet onto a sphere, rendered with POV-Ray](media/demo.gif)
 
-▶ Full videos (MP4): [**water jet**](media/jet.mp4) (20,000 particles, 5 s of physics, half speed) ·
+▶ Full videos (MP4): [**water jet**](media/jet.mp4) (52,000 particles, 6.5 s of physics, half speed) ·
 [**dam break**](media/dam_break.mp4) (15,400 particles, 3 s) · ray-traced frame by frame
 
 It started as a university assignment on fluid dynamics (a per-particle Python
@@ -28,10 +28,10 @@ stable, and produces a reproducible, tested pipeline from physics to final video
   - Neighbor search is a sorted **cell list built with array operations only**: every interacting pair is produced once, no per-particle Python loop.
   - Pair forces are applied with opposite signs (Newton's third law), so internal forces **conserve momentum to machine precision** (tested).
   - An optional **Numba** backend runs the same equations as compiled, `prange`-parallel gather loops: **~80× faster** than the original loop solver.
-- **Continuous jet emitter**: layers leave the nozzle at their exact emission time (not at the next substep), so the stream keeps a uniform spacing instead of pulsing.
+- **Continuous jet emitter**: layers leave the nozzle at their exact emission time (not at the next substep), so the stream keeps a uniform spacing instead of pulsing. The sphere's stand is a real obstacle the water flows around, not just part of the picture.
 - **Surface reconstruction**: particles → trilinear splat → FFT kernel smoothing → marching cubes, ~0.1 s/frame. Isolated spray particles are rendered as droplets. Meshes can be exported as OBJ for Blender.
 - **Decoupled pipeline**: simulate once into a compact particle cache, then render (resumable) as many times as needed with different looks.
-- **Tested & linted in CI**: 22 tests, including NumPy-vs-Numba equivalence, momentum conservation, PBF incompressibility, neighbor search vs brute force and binary export formats.
+- **Tested & linted in CI**: 23 tests, including NumPy-vs-Numba equivalence, momentum conservation, PBF incompressibility, neighbor search vs brute force and binary export formats.
 
 ## Pipeline
 
@@ -110,8 +110,8 @@ pip install -e ".[all]"          # numpy + numba, scikit-image, matplotlib, pyte
 ```bash
 # 1. Simulate the dam break into output/cache (about 1.5 min with Numba)
 sph-sim --scene dam-break --frames 300
-#    ...or the water jet (about 4.5 min; render it with --width 960 --height 960)
-sph-sim --scene jet --frames 300
+#    ...or the water jet (about 12 min)
+sph-sim --scene jet
 
 # 2. Ray-trace frames (resumable; --frames 0:50 for a quick look, --preset dark for a studio look)
 sph-render --width 1280 --height 720

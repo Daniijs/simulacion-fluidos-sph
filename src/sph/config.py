@@ -111,6 +111,24 @@ class SphereObstacle:
     radius: float = 0.4
     restitution: float = 0.1
     friction: float = 0.995
+    # Radius of the post holding the sphere up, as a fraction of its radius
+    # (0 = floating sphere). The post is a real obstacle the water flows around.
+    stand_ratio: float = 0.14
+
+    def stand(self, floor_y: float) -> CylinderObstacle | None:
+        """The vertical post from the floor to the sphere's centre, if any."""
+        if self.stand_ratio <= 0.0:
+            return None
+        cx, cy, cz = self.center
+        return CylinderObstacle(
+            x=cx,
+            z=cz,
+            radius=self.stand_ratio * self.radius,
+            y_min=floor_y,
+            y_max=cy,
+            restitution=self.restitution,
+            friction=self.friction,
+        )
 
 
 @dataclass(frozen=True)
@@ -324,11 +342,13 @@ def classic_config() -> SimulationConfig:
 
 
 def jet_config() -> SimulationConfig:
-    """Continuous vertical jet from a nozzle onto a sphere, filling a small tank.
+    """Continuous vertical jet from a nozzle onto the top of a sphere in a long tank.
 
-    The nozzle speed is chosen so the stream at most doubles its particle
-    spacing before impact (it accelerates from 2.2 to ~3.6 m/s), which keeps
-    the column continuous instead of breaking into separate layers.
+    The jet is coaxial with the sphere, so the water splits into a sheet over
+    it and spreads to both ends of the tank. The nozzle speed is chosen so the
+    stream at most doubles its particle spacing before impact (it accelerates
+    from 2.2 to ~3.6 m/s), which keeps the column continuous instead of
+    breaking into separate layers.
     """
     s = 0.015
     return SimulationConfig(
@@ -341,22 +361,24 @@ def jet_config() -> SimulationConfig:
             speed_of_sound=40.0,
         ),
         tank=TankBounds(
-            x_min=-0.55,
-            x_max=0.55,
+            x_min=-0.95,
+            x_max=0.95,
             y_min=0.0,
-            y_max=1.25,
+            y_max=1.2,
             z_min=-0.36,
             z_max=0.36,
             wall_thickness=0.02,
             restitution=0.2,
             friction=0.95,
         ),
-        spheres=(SphereObstacle(center=(-0.10, 0.40, 0.0), radius=0.19, restitution=0.05, friction=0.99),),
+        spheres=(
+            SphereObstacle(center=(0.0, 0.40, 0.0), radius=0.19, restitution=0.05, friction=0.99, stand_ratio=0.22),
+        ),
         emitter=EmitterConfig(
-            position=(-0.065, 1.08, 0.025),
-            velocity=(0.0, -2.2, 0.0),
-            column_radius=0.05,
-            total_layers=550,  # 550 * 1.1 s / 2.2 m/s = 4.1 s of flow
+            position=(0.0, 1.02, 0.0),
+            velocity=(0.0, -2.0, 0.0),
+            column_radius=0.075,
+            total_layers=560,  # 560 * 1.1 s / 2.0 m/s = 4.6 s of flow
             layer_rotation_step=0.61,
             axial_jitter=0.3,
         ),
@@ -364,11 +386,11 @@ def jet_config() -> SimulationConfig:
         # tension to balance it, it blows the free jet open into a cone.
         pbf=PBFConfig(substeps=8, scorr_k=0.0),
         frame_time=1.0 / 60.0,
-        total_frames=330,
+        total_frames=390,
         surface_kernel_radius=2.5,  # smoother free jet
         surface_iso_level=0.3,  # also mesh the sheet that leaves the sphere
-        camera=CameraConfig(location=(0.80, 0.85, -2.05), look_at=(-0.03, 0.50, 0.0), angle=39.0),
-        initial_capacity=25000,
+        camera=CameraConfig(location=(0.35, 1.2, -2.95), look_at=(0.0, 0.53, 0.0), angle=47.0),
+        initial_capacity=48000,
     )
 
 

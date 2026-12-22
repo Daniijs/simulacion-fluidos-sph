@@ -84,6 +84,8 @@ class FluidSimulation:
             else None
         )
         self.sim_time = 0.0
+        stands = (sphere.stand(config.tank.y_min) for sphere in config.spheres)
+        self._cylinders = config.cylinders + tuple(c for c in stands if c is not None)
 
         if config.initial_block is not None:
             pos, vel = generate_fluid_block(config.initial_block, config.fluid)
@@ -100,7 +102,7 @@ class FluidSimulation:
         resolve_tank_collisions(particles, self.config.tank)
         for sphere in self.config.spheres:
             resolve_sphere_collision(particles, sphere)
-        for cylinder in self.config.cylinders:
+        for cylinder in self._cylinders:
             resolve_cylinder_collision(particles, cylinder)
         for box in self.config.boxes:
             resolve_box_collision(particles, box)
