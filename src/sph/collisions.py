@@ -193,13 +193,24 @@ def resolve_box_collision(particles: ParticleSystem, obstacle: BoxObstacle) -> N
                 vel[ai, t_axis] *= obstacle.friction
 
 
-def resolve_tumbler_collision(particles: ParticleSystem, glass: TumblerConfig, margin: float = 0.0) -> None:
+def in_tumbler(particles: ParticleSystem, glass: TumblerConfig) -> np.ndarray:
+    """Mask of the particles in the glass's cavity, below the rim."""
+    pos = particles.positions[: particles.count]
+    rho = np.hypot(pos[:, 0] - glass.x, pos[:, 2] - glass.z)
+    return (rho < glass.inner_radius) & (pos[:, 1] > glass.base_top) & (pos[:, 1] < glass.rim)
+
+
+def resolve_tumbler_collision(
+    particles: ParticleSystem, glass: TumblerConfig, margin: float = 0.0, contained: np.ndarray | None = None
+) -> None:
     """Keep particles out of a glass's walls and base (inflated by ``margin``).
 
     The solid is the base disc (radius ``outer_radius``, up to ``base_top``) plus
     the wall ring (``inner_radius`` to ``outer_radius``, up to ``rim``). A particle
     inside it goes to the nearest of the surfaces that bound it there: the
-    inner wall, the base top, the outer wall or the rim.
+    inner wall, the base top, the outer wall or the rim. Particles flagged in
+    ``contained`` were in the glass a moment ago and never leave through the wall,
+    however hard a moving cube has pushed them into it.
     """
     num = particles.count
     if num == 0:
@@ -215,6 +226,8 @@ def resolve_tumbler_collision(particles: ParticleSystem, glass: TumblerConfig, m
     in_base = (rho < r_out) & (y < base_top)
     in_wall = (rho > r_in) & (rho < r_out) & (y < rim)
     solid = in_base | in_wall
+    if contained is not None:
+        solid |= contained & (y < rim) & ((rho > r_in) | (y < base_top))
     if not np.any(solid):
         return
     idx = np.flatnonzero(solid)
@@ -225,6 +238,8 @@ def resolve_tumbler_collision(particles: ParticleSystem, glass: TumblerConfig, m
     d_base = np.where(rho_s < r_in, base_top - y_s, inf)
     d_outer = r_out - rho_s
     d_rim = np.where(rho_s > r_in, rim - y_s, inf)
+    if contained is not None:
+        d_outer = np.where(contained[idx], inf, d_outer)
     choice = np.argmin(np.stack([d_inner, d_base, d_outer, d_rim]), axis=0)
 
     safe = np.maximum(rho_s, 1e-9)

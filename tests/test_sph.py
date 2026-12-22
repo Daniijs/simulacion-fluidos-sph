@@ -435,6 +435,16 @@ class TestGlassAndIce(unittest.TestCase):
         for k, (name, (_, expected)) in enumerate(cases.items()):
             np.testing.assert_allclose(ps.positions[k], expected, atol=1e-6, err_msg=name)
 
+    def test_contained_liquid_never_crosses_the_glass(self) -> None:
+        glass = TumblerConfig(inner_radius=0.04, wall=0.004, base_top=0.012, rim=0.09)
+        ps = ParticleSystem(initial_capacity=3)
+        # Pushed deep into the wall, right through it, and deep into the base.
+        pushed = np.array([[0.0435, 0.05, 0], [0, 0.05, 0.047], [0.01, 0.002, 0]], np.float32)
+        ps.add_batch(pushed, np.zeros((3, 3)), 1e-5)
+        resolve_tumbler_collision(ps, glass, contained=np.ones(3, dtype=bool))
+        expected = [[0.04, 0.05, 0], [0, 0.05, 0.04], [0.01, 0.012, 0]]
+        np.testing.assert_allclose(ps.positions[:3], expected, atol=1e-6)
+
     def test_surface_tension_conserves_momentum_and_backends_agree(self) -> None:
         rng = np.random.default_rng(5)
         fluid = FluidConfig(particle_spacing=0.002, smoothing_radius=0.0045)

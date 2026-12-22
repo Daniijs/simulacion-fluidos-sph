@@ -122,8 +122,9 @@ class PovRayExporter:
             '#include "glass.inc"\n\n'
             "global_settings {\n"
             "  assumed_gamma 1.0\n"
-            f"  max_trace_level {10 if config.glass is None else 32}\n"
-            "  photons { count 120000 autostop 0 jitter 0.4 }\n"
+            # Nested glass, liquid and ice need more bounces; the bailout drops the ones too dim to see.
+            + ("  max_trace_level 10\n" if config.glass is None else "  max_trace_level 16\n  adc_bailout 0.02\n")
+            + "  photons { count 120000 autostop 0 jitter 0.4 }\n"
             "}\n\n"
             "camera {\n"
             f"  location <{cam[0]:.3f}, {cam[1]:.3f}, {cam[2]:.3f}>\n"

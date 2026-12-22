@@ -92,7 +92,8 @@ def studio_header() -> str:
 def tumbler_block(glass: TumblerConfig) -> str:
     """Thick-based rocks glass with rounded edges, matching the collision geometry."""
     r_in, r_out, wall = glass.inner_radius, glass.outer_radius, glass.wall
-    foot, lip = wall, 0.5 * wall
+    # A generously rounded foot is a chaotic lens: it renders as white grain.
+    foot, lip = 0.2 * wall, 0.5 * wall
     top = glass.rim - lip
     return (
         "// Tumbler\n"

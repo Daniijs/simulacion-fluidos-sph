@@ -5,7 +5,10 @@ from __future__ import annotations
 import time
 from typing import Protocol
 
+import numpy as np
+
 from sph.collisions import (
+    in_tumbler,
     resolve_box_collision,
     resolve_cylinder_collision,
     resolve_sphere_collision,
@@ -93,6 +96,7 @@ class FluidSimulation:
         # With solid_density the solids push back before contact, so clamping is only a safety net.
         self._solid_margin = (0.15 if config.pbf.solid_density else 0.5) * config.fluid.particle_spacing
         self.walls = SolidBoundary(config, self.rigid) if config.pbf.solid_density else None
+        self._contained: np.ndarray | None = None  # particles in the glass at the start of the substep
         self._cube_margin = self._solid_margin - (self.walls.inset if self.walls is not None else 0.0)
         self.particles.body_poses = self.rigid.poses() if self.rigid is not None else None
 
@@ -116,14 +120,18 @@ class FluidSimulation:
         for box in self.config.boxes:
             resolve_box_collision(particles, box)
         if self.config.glass is not None:
-            resolve_tumbler_collision(particles, self.config.glass, margin=self._solid_margin)
+            resolve_tumbler_collision(particles, self.config.glass, self._solid_margin, self._contained)
         if self.rigid is not None:
             self.rigid.collide_particles(particles, self.dt, self._cube_margin)
+            if self.config.glass is not None:  # the glass has the last word
+                resolve_tumbler_collision(particles, self.config.glass, self._solid_margin, self._contained)
 
     def step_substep(self) -> None:
         """Advance the simulation by one substep ``dt``."""
         if self.emitter is not None:
             self.emitter.step(self.particles, self.dt)
+        if self.config.glass is not None:
+            self._contained = in_tumbler(self.particles, self.config.glass)
         if self.rigid is not None:
             self.rigid.step(self.dt, self.sim_time)
 
