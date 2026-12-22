@@ -495,9 +495,62 @@ def jet_compact_config() -> SimulationConfig:
     )
 
 
+def whisky_config() -> SimulationConfig:
+    """Whisky poured over ice in a tumbler, then one more cube dropped in (true scale).
+
+    The scene is 8 cm wide, where surface tension matters: at this spacing a
+    coefficient of 0.29 reproduces the oscillation period of a water drop
+    (0.072 N/m), and it scales with the tension, so 0.12 stands for whisky
+    (about 0.03 N/m). Frames are 1/90 s apart, for 3x slow motion at 30 fps.
+    """
+    s = 0.002
+    glass = TumblerConfig(inner_radius=0.04, wall=0.004, base_top=0.014, rim=0.095)
+    size = 0.028
+    rest = glass.base_top + size / 2 + 0.0005
+    return SimulationConfig(
+        name="whisky",
+        fluid=FluidConfig(
+            particle_spacing=s,
+            particle_radius=0.6 * s,
+            smoothing_radius=2.25 * s,
+            rest_density=950.0,  # 40 % vol.
+        ),
+        tank=TankBounds(-0.13, 0.13, 0.0, 0.30, -0.13, 0.13, wall_thickness=0.0, restitution=0.0, friction=0.9),
+        glass=glass,
+        ice=(
+            IceCubeConfig(center=(-0.0185, rest, 0.004), size=size, rotation=(0.0, 24.0, 0.0)),
+            IceCubeConfig(center=(0.0175, rest, -0.007), size=size, rotation=(0.0, -31.0, 0.0)),
+            IceCubeConfig(
+                center=(-0.004, 0.225, 0.012),
+                size=size,
+                rotation=(28.0, 15.0, 35.0),
+                release_time=1.75,
+                angular_velocity=(3.0, 1.0, -4.0),
+            ),
+        ),
+        emitter=EmitterConfig(
+            position=(0.055, 0.21, 0.004),
+            velocity=(-0.35, -0.55, 0.0),
+            column_radius=0.0065,
+            total_layers=420,  # 420 * 1.1 s / 0.65 m/s = 1.4 s of flow
+            layer_rotation_step=0.61,
+            axial_jitter=0.3,
+        ),
+        pbf=PBFConfig(substeps=10, scorr_k=0.0, surface_tension=0.12, xsph=0.1, solid_density=True),
+        frame_time=1.0 / 90.0,
+        total_frames=270,
+        surface_kernel_radius=2.5,
+        surface_iso_level=0.35,
+        show_tank=False,
+        camera=CameraConfig(location=(0.0, 0.082, -0.42), look_at=(0.0, 0.061, 0.0), angle=22.0),
+        initial_capacity=24000,
+    )
+
+
 SCENE_PRESETS = {
     "jet": jet_config,
     "jet-compact": jet_compact_config,
+    "whisky": whisky_config,
     "dam-break": dam_break_config,
     "cascade": cascade_config,
     "classic": classic_config,

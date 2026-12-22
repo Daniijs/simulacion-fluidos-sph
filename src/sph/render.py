@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from sph.config import scene_preset
-from sph.exporters.cache import cached_frames, load_frame, load_meta
+from sph.exporters.cache import cached_frames, load_bodies, load_frame, load_meta
 from sph.exporters.povray import PovRayExporter
 
 
@@ -52,7 +52,8 @@ def render_frames(
             continue
         positions, _, sim_time = load_frame(cache_dir, frame)
         pov = out_dir / f"render_{frame:04d}.pov"
-        pov.write_text(exporter.scene(positions, config, frame, sim_time), encoding="utf-8")
+        text = exporter.scene(positions, config, frame, sim_time, load_bodies(cache_dir, frame))
+        pov.write_text(text, encoding="utf-8")
         if obj_dir is not None:
             obj_dir.mkdir(parents=True, exist_ok=True)
             mesh = exporter.surface_mesh(positions, config)

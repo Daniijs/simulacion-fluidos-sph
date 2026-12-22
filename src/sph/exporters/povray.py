@@ -13,6 +13,7 @@ from sph.config import (
     SphereObstacle,
     TankBounds,
 )
+from sph.exporters.studio import WHISKY_MATERIAL, studio_scene
 from sph.particles import ParticleSystem
 
 
@@ -59,7 +60,8 @@ class PovRayExporter:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         filepath = self.output_dir / f"render_{frame_index:04d}.pov"
         positions = particles.positions[: particles.count]
-        filepath.write_text(self.scene(positions, config, frame_index, elapsed_sim_time), encoding="utf-8")
+        text = self.scene(positions, config, frame_index, elapsed_sim_time, particles.body_poses)
+        filepath.write_text(text, encoding="utf-8")
         return filepath
 
     def scene(
@@ -68,8 +70,13 @@ class PovRayExporter:
         config: SimulationConfig,
         frame_index: int = 0,
         elapsed_sim_time: float = 0.0,
+        bodies: np.ndarray | None = None,
     ) -> str:
         """Return the complete POV-Ray scene text for one frame."""
+        if config.glass is not None:  # drinks scenes have their own studio set
+            text = self._header_and_camera_block(frame_index, elapsed_sim_time, config)
+            text += studio_scene(config, bodies) + self._mesh_block(positions, config, bodies)
+            return text if self.caustics else _strip_photons(text)
         parts = [
             self._header_and_camera_block(frame_index, elapsed_sim_time, config),
             self._environment_block(config.tank),
@@ -111,7 +118,7 @@ class PovRayExporter:
             '#include "glass.inc"\n\n'
             "global_settings {\n"
             "  assumed_gamma 1.0\n"
-            "  max_trace_level 10\n"
+            f"  max_trace_level {10 if config.glass is None else 32}\n"
             "  photons { count 120000 autostop 0 jitter 0.4 }\n"
             "}\n\n"
             "camera {\n"
@@ -373,23 +380,28 @@ class PovRayExporter:
         """Reconstruct the fluid surface mesh for ``positions`` (cached reconstructor)."""
         return self._surface_reconstructor(config).mesh(positions)
 
-    def _mesh_block(self, positions: np.ndarray, config: SimulationConfig) -> str:
+    def _mesh_block(self, positions: np.ndarray, config: SimulationConfig, bodies: np.ndarray | None = None) -> str:
         if len(positions) == 0:
             return ""
         rec = self._surface_reconstructor(config)
         phi = rec.field(positions)
-        mesh = rec.mesh(positions, field=phi)
+        drink = config.glass is not None
+        mesh = rec.mesh(positions, field=rec.wet_solids(phi, bodies) if drink else phi)
+        if drink and mesh is not None:
+            mesh = rec.snap_to_solids(mesh, bodies)
+        material = WHISKY_MATERIAL if drink else _WATER_MATERIAL
+        digits, nd = (6, 4) if drink else (4, 3)  # a glass needs finer coordinates than a tank
         parts = []
         if mesh is not None:
-            verts = "".join(f"<{x:.4f},{y:.4f},{z:.4f}>," for x, y, z in mesh.vertices)
-            norms = "".join(f"<{x:.3f},{y:.3f},{z:.3f}>," for x, y, z in mesh.normals)
+            verts = "".join(f"<{x:.{digits}f},{y:.{digits}f},{z:.{digits}f}>," for x, y, z in mesh.vertices)
+            norms = "".join(f"<{x:.{nd}f},{y:.{nd}f},{z:.{nd}f}>," for x, y, z in mesh.normals)
             faces = "".join(f"<{a},{b},{c}>," for a, b, c in mesh.faces)
             parts.append(
                 "// Water surface: marching-cubes mesh with Beer-Lambert absorption\n"
                 "mesh2 {\n"
                 f"  vertex_vectors {{ {len(mesh.vertices)}, {verts[:-1]} }}\n"
                 f"  normal_vectors {{ {len(mesh.normals)}, {norms[:-1]} }}\n"
-                f"  face_indices {{ {len(mesh.faces)}, {faces[:-1]} }}\n" + _WATER_MATERIAL + "}\n"
+                f"  face_indices {{ {len(mesh.faces)}, {faces[:-1]} }}\n" + material + "}\n"
             )
         if self.droplets:
             spray = positions[rec.spray_mask(positions, phi)]
@@ -397,8 +409,10 @@ class PovRayExporter:
                 # Small clear drops without refraction: refractive ones multiply the render time.
                 r = 0.36 * config.fluid.particle_spacing
                 # Top-level objects (not a union) so POV-Ray's bounding hierarchy covers them.
-                tail = f"{r:.4f} material {{ Spray }} no_shadow }}\n"
-                drops = "".join(f"sphere {{ <{x:.4f},{y:.4f},{z:.4f}>, " + tail for x, y, z in spray)
+                tail = f"{r:.{digits}f} material {{ Spray }} no_shadow }}\n"
+                drops = "".join(
+                    f"sphere {{ <{x:.{digits}f},{y:.{digits}f},{z:.{digits}f}>, " + tail for x, y, z in spray
+                )
                 parts.append(
                     "// Spray: isolated drops away from the meshed fluid\n"
                     "#declare Spray = material { texture {\n" + _SPRAY_MATERIAL + "} }\n" + drops

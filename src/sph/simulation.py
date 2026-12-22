@@ -136,6 +136,7 @@ class FluidSimulation:
                 step_semi_implicit_euler(self.particles, self.dt, self.config.gravity)
                 self.collide(self.particles)
         if self.rigid is not None:
+            self.rigid.film_pressure(self.particles, self.dt)
             self.rigid.apply_fluid_impulses()
 
         self.sim_time += self.dt

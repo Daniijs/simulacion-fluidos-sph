@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from sph.config import SimulationConfig, scene_preset
-from sph.exporters.cache import cached_frames, load_frame, load_meta
+from sph.exporters.cache import cached_frames, load_bodies, load_frame, load_meta
 
 # Sequential blue, from the step that still reads on white (resting water
 # must stay visible) to the darkest one.
@@ -30,6 +30,7 @@ SOLID_EDGE = "#a8a8a8"
 SCENE_TITLES = {
     "jet": "Water jet onto a sphere",
     "jet-compact": "Off-centre water jet, compact tank",
+    "whisky": "Whisky poured over ice",
     "dam-break": "Dam break around two pillars and a weir",
 }
 
@@ -88,6 +89,41 @@ def _nozzle(ax, config: SimulationConfig, patches, top_view: bool) -> None:
         ax.add_patch(patches.Rectangle((ex - r, ey), 2 * r, top - ey, zorder=4, **_solid()))
 
 
+def _drink(ax, config: SimulationConfig, bodies: np.ndarray | None, patches, top_view: bool) -> None:
+    """The tumbler in section and the outline of every ice cube."""
+    g = config.glass
+    if g is None:
+        return
+    if top_view:
+        for r in (g.inner_radius, g.outer_radius):
+            ax.add_patch(patches.Circle((g.x, g.z), r, fill=False, ec=SOLID_EDGE, lw=0.8, zorder=4))
+    else:
+        r = g.outer_radius
+        ax.add_patch(patches.Rectangle((g.x - r, 0.0), 2 * r, g.base_top, zorder=4, **_solid()))
+        for x in (g.x - r, g.x + g.inner_radius):
+            ax.add_patch(patches.Rectangle((x, g.base_top), g.wall, g.rim - g.base_top, zorder=4, **_solid()))
+    if bodies is None:
+        return
+    from scipy.spatial import ConvexHull
+
+    corners = np.stack(np.meshgrid(*[(-0.5, 0.5)] * 3, indexing="ij"), axis=-1).reshape(-1, 3)
+    for cube, pose in zip(config.ice, bodies, strict=True):
+        if pose[0, 1] > _view(config)[1][1]:
+            continue  # still waiting above the picture
+        flat = (pose[0] + cube.size * corners @ pose[1:].T)[:, [0, 2 if top_view else 1]]
+        outline = flat[ConvexHull(flat).vertices]
+        ax.add_patch(patches.Polygon(outline, closed=True, fc=(1, 1, 1, 0.45), ec=INK, lw=0.9, zorder=5))
+
+
+def _view(config: SimulationConfig) -> tuple[np.ndarray, np.ndarray]:
+    """Region to draw: the tank, or the surroundings of the glass."""
+    g = config.glass
+    if g is None:
+        return np.array(config.tank.min_corner), np.array(config.tank.max_corner)
+    r = 1.45 * g.outer_radius
+    return np.array([g.x - r, 0.0, g.z - r]), np.array([g.x + r, 1.5 * g.rim, g.z + r])
+
+
 def _solid() -> dict:
     return {"fc": SOLID_FILL, "ec": SOLID_EDGE, "lw": 0.8}
 
@@ -120,14 +156,16 @@ def snapshot_sheet(
     import matplotlib.pyplot as plt
     from matplotlib import patches
     from matplotlib.colors import LinearSegmentedColormap, Normalize
-    from matplotlib.ticker import FormatStrFormatter, MultipleLocator
+    from matplotlib.ticker import FuncFormatter, MultipleLocator
 
     cache_dir = Path(cache_dir)
     meta = load_meta(cache_dir)
     config = scene_preset(meta["scene"])
-    tank = config.tank
+    lower, upper = _view(config)
+    small = config.glass is not None  # centimetres instead of metres
     frames = [_frame_for_time(cache_dir, t, meta["frame_time"]) for t in times]
     data = [load_frame(cache_dir, f) for f in frames]
+    poses = [load_bodies(cache_dir, f) for f in frames]
 
     speeds = [np.linalg.norm(v, axis=1) for _, v, _ in data]
     if vmax is None:
@@ -136,8 +174,9 @@ def snapshot_sheet(
     cmap = LinearSegmentedColormap.from_list("speed", SPEED_RAMP)
     norm = Normalize(0.0, vmax)
 
-    pad = 0.04
-    sx, sy, sz = tank.size
+    sx, sy, sz = upper - lower
+    pad = 0.021 * sx
+    unit = "cm" if small else "m"
     n = len(times)
     ncols = min(columns, n)
     nrows = -(-n // ncols)
@@ -168,11 +207,14 @@ def snapshot_sheet(
         for axis, bottom, h in panels:
             ax = fig.add_axes((x0 / fig_w, bottom / fig_h, w / fig_w, h / fig_h))
             other = 2 if axis == 1 else 1  # depth coordinate for draw order
-            lo, hi = (tank.y_min, tank.y_max) if axis == 1 else (tank.z_min, tank.z_max)
-            ax.set_xlim(tank.x_min - pad, tank.x_max + pad)
+            lo, hi = (lower[1], upper[1]) if axis == 1 else (lower[2], upper[2])
+            ax.set_xlim(lower[0] - pad, upper[0] + pad)
             ax.set_ylim(lo - pad, hi + pad)
             ax.set_aspect("equal")
-            ax.add_patch(patches.Rectangle((tank.x_min, lo), sx, hi - lo, fill=False, ec=AXIS, lw=1.0, zorder=0.5))
+            if small and axis == 1:
+                ax.plot([lower[0], upper[0]], [0, 0], color=AXIS, lw=1.0, zorder=0.5)  # the table
+            elif not small:
+                ax.add_patch(patches.Rectangle((lower[0], lo), sx, hi - lo, fill=False, ec=AXIS, lw=1.0, zorder=0.5))
             # Far particles first; solids between the particles behind and in front of them.
             order = np.argsort(-pos[:, other] if axis == 1 else pos[:, other])
             split = _occlusion_level(config, other)
@@ -188,21 +230,24 @@ def snapshot_sheet(
                     lw=0, rasterized=True, zorder=z,
                 )
             (_solids_side if axis == 1 else _solids_top)(ax, config, _Z(patches, 2))
-            _nozzle(ax, config, patches, top_view=axis == 2)
+            if small:
+                _drink(ax, config, poses[k], patches, top_view=axis == 2)
+            else:
+                _nozzle(ax, config, patches, top_view=axis == 2)
 
             for spine in ax.spines.values():
                 spine.set_visible(False)
             ax.tick_params(colors=INK_2, length=2.5, width=0.6, labelsize=7.5)
-            ax.xaxis.set_major_locator(MultipleLocator(0.5))
-            ax.yaxis.set_major_locator(MultipleLocator(0.3 if axis == 2 else 0.5))
-            ax.xaxis.set_major_formatter(FormatStrFormatter("%g"))
-            ax.yaxis.set_major_formatter(FormatStrFormatter("%g"))
+            ax.xaxis.set_major_locator(MultipleLocator(0.04 if small else 0.5))
+            ax.yaxis.set_major_locator(MultipleLocator(0.04 if small else 0.3 if axis == 2 else 0.5))
+            for ticks in (ax.xaxis, ax.yaxis):
+                ticks.set_major_formatter(FuncFormatter(lambda v, _: f"{v * (100 if small else 1):g}"))
             if axis == 1 or not last_row:
                 ax.set_xticklabels([])
             else:
-                ax.set_xlabel("x (m)", color=INK_2, fontsize=7.5, labelpad=2)
+                ax.set_xlabel(f"x ({unit})", color=INK_2, fontsize=7.5, labelpad=2)
             if c == 0:
-                ax.set_ylabel("y (m)" if axis == 1 else "z (m)", color=INK_2, fontsize=7.5, labelpad=3)
+                ax.set_ylabel(f"{'y' if axis == 1 else 'z'} ({unit})", color=INK_2, fontsize=7.5, labelpad=3)
             else:
                 ax.set_yticklabels([])
         fig.text(x0 / fig_w, (y_top - label_h + 0.07) / fig_h, f"t = {t:.2f} s", ha="left", va="bottom",
@@ -219,14 +264,17 @@ def snapshot_sheet(
         f"{config.solver.upper()} solver · spacing {config.fluid.particle_spacing * 100:.1f} cm",
         color=INK_2, fontsize=8.5, va="top",
     )
+    if small:
+        solids = "Grey: glass. Black outlines: ice."
+    else:
+        solids = "Grey: obstacles" + (" and nozzle (dashed from above)." if config.emitter is not None else ".")
     cax = fig.add_axes((left_m / fig_w, 0.42 / fig_h, 2.2 / fig_w, 0.11 / fig_h))
     bar = fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax, orientation="horizontal")
     bar.outline.set_visible(False)
     bar.ax.tick_params(colors=INK_2, length=2, labelsize=7.5)
     bar.set_label("Particle speed (m/s)", color=INK_2, fontsize=7.5, labelpad=3)
     fig.text(
-        (left_m + 2.6) / fig_w, 0.49 / fig_h, "Each block: side view (front) above, top view below. Grey: obstacles"
-        + (" and nozzle (dashed from above)." if config.emitter is not None else "."),
+        (left_m + 2.6) / fig_w, 0.49 / fig_h, "Each block: side view (front) above, top view below. " + solids,
         color=INK_2, fontsize=7.5, va="center",
     )
 

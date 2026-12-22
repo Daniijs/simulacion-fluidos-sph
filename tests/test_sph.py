@@ -564,6 +564,43 @@ class TestGlassAndIce(unittest.TestCase):
             submerged.append((level - bottom) / size)
         self.assertAlmostEqual(np.mean(submerged[40:]), density / 1000.0, delta=0.08)
 
+    def test_flat_cube_lifts_off_a_flooded_base(self) -> None:
+        cfg = scene_preset("whisky")
+        glass, cube_cfg = cfg.glass, cfg.ice[0]
+        rigid = RigidBodySystem(replace(cfg, ice=(replace(cube_cfg, center=(0.0, glass.base_top + 0.014, 0.0)),)))
+        rng = np.random.default_rng(2)
+        ps = ParticleSystem(initial_capacity=2000)
+        pos = np.zeros((2000, 3), dtype=np.float32)
+        pos[:, 0] = 0.03  # a pool around the cube, 40 mm deep
+        pos[:, 1] = rng.uniform(glass.base_top, glass.base_top + 0.040, 2000)
+        ps.add_batch(pos, np.zeros_like(pos), 1e-5)
+        cube, dt = rigid.bodies[0], 0.001
+        rigid.film_pressure(ps, dt)
+        expected = cfg.fluid.rest_density * 9.81 * 0.040 * cube.size**2 * dt
+        self.assertAlmostEqual(cube.impulse[1] / expected, 1.0, delta=0.05)
+        np.testing.assert_allclose(cube.impulse[[0, 2]], 0.0, atol=1e-9)
+
+    @unittest.skipUnless(importlib.util.find_spec("skimage"), "scikit-image not installed")
+    def test_liquid_mesh_overlaps_glass_and_ice(self) -> None:
+        from sph.surface import SurfaceReconstructor
+
+        cfg = scene_preset("whisky")
+        glass, s = cfg.glass, cfg.fluid.particle_spacing
+        axis = np.arange(-0.04 + s / 2, 0.04, s)
+        grid = np.meshgrid(axis, np.arange(glass.base_top + s / 2, 0.045, s), axis, indexing="ij")
+        pos = np.stack(grid, axis=-1).reshape(-1, 3)
+        rigid = RigidBodySystem(cfg)
+        outside_ice = np.min([b.sdf(pos)[0] for b in rigid.bodies], axis=0) > 0.3 * s
+        pos = pos[outside_ice & (np.hypot(pos[:, 0], pos[:, 2]) < glass.inner_radius - 0.3 * s)]
+        rec = SurfaceReconstructor(cfg)
+        mesh = rec.snap_to_solids(rec.mesh(pos, field=rec.wet_solids(rec.field(pos), rigid.poses())), rigid.poses())
+        rho = np.hypot(mesh.vertices[:, 0], mesh.vertices[:, 2])
+        at_wall = (rho > glass.inner_radius - 0.002) & (np.abs(mesh.vertices[:, 1] - 0.030) < 0.008)
+        np.testing.assert_allclose(rho[at_wall], glass.inner_radius + 0.4 * s, atol=1e-5)
+        text = PovRayExporter("unused").scene(pos, cfg, bodies=rigid.poses())
+        self.assertEqual(text.count("Round_Box_Merge"), 3)
+        self.assertEqual(text.count("{"), text.count("}"))
+
 
 if __name__ == "__main__":
     unittest.main()

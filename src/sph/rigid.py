@@ -47,6 +47,7 @@ class RigidCube:
 
     def __init__(self, config: IceCubeConfig) -> None:
         self.config = config
+        self.size = config.size
         self.radius = config.rounding * config.size
         self.half_inner = 0.5 * config.size - self.radius
         self.mass = config.density * config.size**3
@@ -81,6 +82,9 @@ class RigidCube:
         return np.vstack([self.center, self.rotation])
 
 
+FILM_GRID = 5  # points per face edge where film pressure is evaluated
+
+
 class RigidBodySystem:
     """Advances the ice cubes and exchanges momentum with the fluid."""
 
@@ -89,6 +93,12 @@ class RigidBodySystem:
         self.bodies = [RigidCube(c) for c in config.ice]
         self.iterations = iterations
         self.restitution = 0.15
+        # Face-centred grid on the unit cube, for the pressure of thin films.
+        c = (np.arange(FILM_GRID) + 0.5) / FILM_GRID - 0.5
+        u, v = (g.ravel() for g in np.meshgrid(c, c, indexing="ij"))
+        faces = [(axis, sign) for axis in range(3) for sign in (-1.0, 1.0)]
+        self._film_points = np.concatenate([np.insert(np.stack([u, v], 1), a, 0.5 * s, axis=1) for a, s in faces])
+        self._film_normals = np.repeat([s * np.eye(3)[a] for a, s in faces], FILM_GRID**2, axis=0)
         self.friction = 0.4
         self.linear_damping = 0.2  # 1/s; air and the fluid's unresolved viscous drag
         self.angular_damping = 1.0
@@ -152,6 +162,46 @@ class RigidBodySystem:
                 j = -m * shift / dt  # impulse on the cube, opposite to the particles'
                 body.impulse += j.sum(axis=0)
                 body.angular_impulse += np.cross(p[inside] - body.center, j).sum(axis=0)
+
+    def film_pressure(self, particles: ParticleSystem, dt: float) -> None:
+        """Pressure of the liquid film between a cube and the solid it rests on.
+
+        The film is far thinner than a particle, so the solver sees nothing under
+        a cube lying flat on the glass and it would stay glued there however deep
+        the drink. Where the gap is under one spacing the film gets the
+        hydrostatic pressure of the surrounding pool.
+        """
+        glass, num = self.config.glass, particles.count
+        if glass is None or num == 0:
+            return
+        pos, vel = particles.positions[:num], particles.velocities[:num]
+        in_glass = np.hypot(pos[:, 0] - glass.x, pos[:, 2] - glass.z) < glass.inner_radius
+        pool = in_glass & (pos[:, 1] < glass.rim) & (np.einsum("ij,ij->i", vel, vel) < 0.6**2)
+        if np.count_nonzero(pool) < 50:
+            return
+        # A pool's particles are spread evenly in height: twice the median depth.
+        level = glass.base_top + 2.0 * (float(np.median(pos[pool, 1])) - glass.base_top)
+        gravity = -self.config.gravity[1]
+        gap_max = self.config.fluid.particle_spacing
+        for body in self.bodies:
+            if not body.released:
+                continue
+            points = body.center + self._film_points * body.size @ body.rotation.T
+            normals = self._film_normals @ body.rotation.T
+            radial = points - (glass.x, 0.0, glass.z)
+            radial[:, 1] = 0.0
+            rho = np.linalg.norm(radial, axis=1)
+            facing_wall = np.einsum("ij,ij->i", normals, radial) > 0.5 * rho
+            narrow = (normals[:, 1] < -0.5) & (points[:, 1] - glass.base_top < gap_max)
+            narrow |= facing_wall & (glass.inner_radius - rho < gap_max)
+            for other in self.bodies:
+                if other is not body:
+                    narrow |= other.sdf(points)[0] < gap_max
+            depth = np.where(narrow, np.maximum(level - points[:, 1], 0.0), 0.0)
+            area = body.size**2 / FILM_GRID**2
+            j = -(self.config.fluid.rest_density * gravity * depth * area * dt)[:, None] * normals
+            body.impulse += j.sum(axis=0)
+            body.angular_impulse += np.cross(points - body.center, j).sum(axis=0)
 
     # ----------------------------------------------------------------- contacts
     def _resolve_contacts(self) -> None:
