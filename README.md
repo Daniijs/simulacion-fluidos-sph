@@ -23,6 +23,9 @@ loop that needed ~23 minutes for a 3-second clip with 3,500 particles. This
 version simulates **4× more particles in under a minute and a half**, stays
 stable, and is tested from the physics to the final video.
 
+**[Technical report (PDF, in Spanish)](docs/memoria.pdf)**: the model, the three scenes, how they compare with
+theory, and what the simulator does not reproduce yet.
+
 ## Three scenes, one engine
 
 Only the preset changes from one scene to the next. They were built in this
@@ -131,11 +134,15 @@ fast particles around the impact.
 - **Continuous inflow.** Layers of particles leave the nozzle at their exact emission
   time, not at the next substep, so the stream keeps an even spacing instead of pulsing.
 - **A free jet.** Nothing holds the column together from the sides. Gravity speeds it
-  up, and since the flow rate is constant it has to get thinner:
+  up, and since the flow rate is constant a real jet gets thinner:
 
   ```math
   v(y) = \sqrt{v_0^2 + 2 g\,y},\qquad r(y) = r_0\sqrt{v_0 / v(y)}
   ```
+
+  The simulated speed follows this within 0.5%. The radius does not: it stays at 7.5 cm
+  where theory gives 5.9 cm, 32 cm below the nozzle. PBF's constraint stops the water from
+  compressing but not from spreading out, so the falling jet loses density instead of width.
 
 - **Curved obstacles.** The sphere pushes particles out along its normal, with
   restitution and friction. Its stand is a real obstacle too, not just part of the picture.
@@ -213,11 +220,13 @@ I = I_0\,e^{-\alpha d},\qquad \alpha_{\text{red}} = 3.1,\quad \alpha_{\text{gree
 | Test | Simulation | Theory |
 |---|---:|---:|
 | Oscillation period of a 3 cm water drop in zero gravity (Rayleigh 1879) | 0.457 s | 0.473 s |
-| Submerged part of an ice cube floating in water (Archimedes) | 94% | 92% |
+| Submerged part of an ice cube floating in water (Archimedes) | 91.4% | 91.7% |
 | Buoyant force on a cube held still under water, relative to Archimedes | 0.98 | 1 |
 
 The drop is how the surface tension coefficient was calibrated, since Akinci's $\gamma$ has
 no direct physical meaning: 0.29 at 2 mm spacing stands for water, and whisky uses 0.12.
+The floating test was repeated with cubes of 400, 600 and 750 kg/m³; the largest error in the
+submerged fraction was 0.014.
 
 #### What went wrong
 
@@ -337,6 +346,7 @@ src/sph/
 ├── plots.py            # sph-plot: side/top snapshot sheets of a cache
 ├── cli.py              # sph-sim
 └── exporters/          # Particle cache, POV-Ray scenes and studio set, RealFlow .bin, FFmpeg video
+docs/memoria.pdf        # Technical report (Spanish)
 benchmarks/             # Backend benchmark incl. the original loop solver
 tests/                  # unittest/pytest suite (run in CI on Python 3.10 and 3.12)
 ```
@@ -351,6 +361,7 @@ ruff check src tests benchmarks
 ## Limitations and next steps
 
 - The water scenes handle walls by position projection only, so particles still compact slightly next to solids. The whisky scene's solid density could be extended to spheres and cylinders.
+- The free jet keeps its width instead of getting thinner as it falls. Adding cohesion to that scene could fix it.
 - PBF leaves a small residual agitation (a few cm/s) in a pool at rest; the whisky scene damps it with stronger XSPH.
 - Quantitative validation of the dam-break front against the Martin & Moyce (1952) experiments.
 - A GPU backend (CUDA via Numba or Taichi) for 10⁶ particles.
