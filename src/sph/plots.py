@@ -29,7 +29,6 @@ SOLID_EDGE = "#a8a8a8"
 
 SCENE_TITLES = {
     "jet": "Water jet onto a sphere",
-    "jet-compact": "Off-centre water jet, compact tank",
     "whisky": "Whisky poured over ice",
     "dam-break": "Dam break around two pillars and a weir",
 }

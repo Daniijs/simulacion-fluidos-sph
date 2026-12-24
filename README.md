@@ -12,7 +12,6 @@ surface reconstruction and an offline **POV-Ray** rendering pipeline.
 ![Water jet onto a sphere, rendered with POV-Ray](media/demo.gif)
 
 ▶ Full videos (MP4): [**water jet**](media/jet.mp4) (52,000 particles, 6.5 s of physics, half speed) ·
-[**compact jet**](media/jet_compact.mp4) (20,000 particles, the first, off-centre version of the jet scene) ·
 [**dam break**](media/dam_break.mp4) (15,400 particles, 3 s) ·
 [**whisky**](media/whisky.mp4) (15,500 particles, 3 s, one-third speed) · ray-traced frame by frame
 
@@ -63,12 +62,6 @@ second and settles once the flow stops. The top view shows the bell as a ring of
 fast particles around the impact.
 
 ![Snapshots of the water-jet scene](media/jet_snapshots.png)
-
-**Compact jet** (`--scene jet-compact`). The first version of the jet scene: a
-thinner jet lands off the sphere's crown, so the sheet runs mostly to one side
-of a smaller tank.
-
-![Snapshots of the compact jet scene](media/jet_compact_snapshots.png)
 
 **Dam break** (`--scene dam-break`). A 0.9 m-high water column collapses, splits around
 two pillars and overtops a weir.
@@ -166,7 +159,7 @@ sph-video --input-dir output/frames --output dam_break.mp4 --gif demo.gif
 sph-plot --times 0.1,0.3,0.6,1,1.5,3 --out dam_break_snapshots.png
 ```
 
-Other options: `--solver wcsph`, `--backend numpy`, `--scene jet|jet-compact|whisky|cascade|classic`,
+Other options: `--solver wcsph`, `--backend numpy`, `--scene jet|whisky|cascade|classic`,
 `--export cache pov realflow`, `sph-render --caustics` (photon mapping) and
 `sph-render --obj-dir output/meshes` (fluid surface as OBJ, one file per frame).
 
